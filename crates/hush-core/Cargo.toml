@@ -1,0 +1,17 @@
+[package]
+name = "hush-core"
+description = "Hush library and export logic, independent of Tauri"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+thiserror = "=2.0.21"
+url = "=2.5.9"
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"

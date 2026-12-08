@@ -1,0 +1,948 @@
+:root {
+  color-scheme: dark;
+  --bg: #000;
+  --panel: #0a0a0a;
+  --raised: #161616;
+  --hover: #1f1f1f;
+  --line: #262626;
+  --line-strong: #3a3a3a;
+  --text: #ededed;
+  --muted: #a1a1a1;
+  --faint: #6e6e6e;
+  --accent: #ededed;
+  --accent-hover: #c7c7c7;
+  --on-accent: #0a0a0a;
+  --danger: #ff6166;
+  --radius: 6px;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  font-size: 14px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-color: var(--line-strong) transparent;
+  scrollbar-width: thin;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  user-select: none;
+}
+
+h1,
+h2,
+p,
+ul,
+dl,
+dd {
+  margin: 0;
+  padding: 0;
+}
+
+h1 {
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+}
+
+h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  font-weight: 500;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--hover);
+}
+
+button:disabled {
+  opacity: 0.45;
+}
+
+:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+button.danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #1a0002;
+  font-weight: 600;
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: #ff8a8e;
+  background: #ff8a8e;
+}
+
+/* Buttons that are only an icon or a row don't have a border. */
+.icon-button,
+.nav-item,
+.menu button,
+.choices button,
+.art-button,
+.play-button {
+  border-color: transparent;
+}
+
+.icon {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+}
+
+.icon-button {
+  position: relative;
+  width: 36px;
+  padding: 0;
+  background: none;
+  color: var(--faint);
+}
+
+.icon-button:hover:not(:disabled) {
+  border-color: transparent;
+  background: none;
+  color: var(--text);
+}
+
+.icon-button[aria-pressed="true"],
+.icon-button[data-active="true"] {
+  color: var(--text);
+}
+
+/* A dot shows that shuffle or repeat is on, since there is no accent color. */
+.transport-buttons .icon-button[aria-pressed="true"]::after,
+.transport-buttons .icon-button[data-active="true"]::after {
+  position: absolute;
+  bottom: 3px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: currentcolor;
+  content: "";
+}
+
+input:not([type="range"]) {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  user-select: text;
+  transition: border-color 0.12s;
+}
+
+input:not([type="range"]):hover {
+  border-color: var(--line-strong);
+}
+
+input:not([type="range"]):focus-visible {
+  border-color: var(--muted);
+  outline: none;
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 12%);
+}
+
+input::placeholder {
+  color: var(--faint);
+}
+
+input[type="range"] {
+  --fill: 0%;
+  height: 16px;
+  min-width: 0;
+  margin: 0;
+  background: none;
+  cursor: pointer;
+  appearance: none;
+}
+
+input[type="range"]:disabled {
+  cursor: default;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border: 0;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--muted) var(--fill),
+    var(--line-strong) var(--fill)
+  );
+}
+
+input[type="range"]:hover:not(:disabled)::-webkit-slider-runnable-track,
+input[type="range"]:focus-visible::-webkit-slider-runnable-track {
+  background: linear-gradient(
+    to right,
+    var(--text) var(--fill),
+    var(--line-strong) var(--fill)
+  );
+}
+
+/* The handle only shows while pointing at the slider, like most music players. */
+input[type="range"]::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text);
+  opacity: 0;
+  appearance: none;
+}
+
+input[type="range"]:hover:not(:disabled)::-webkit-slider-thumb,
+input[type="range"]:focus-visible::-webkit-slider-thumb,
+input[type="range"]:active::-webkit-slider-thumb {
+  opacity: 1;
+}
+
+input[type="range"]:focus-visible {
+  outline: none;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.path {
+  font-family: Consolas, "Malgun Gothic", monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Layout */
+
+.app {
+  display: grid;
+  grid-template: 36px minmax(0, 1fr) 92px / 232px minmax(0, 1fr);
+  height: 100%;
+}
+
+.title-bar {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: stretch;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.title-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.window-buttons {
+  display: flex;
+}
+
+.window-buttons button {
+  width: 46px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-family: "Segoe MDL2 Assets", "Segoe Fluent Icons";
+  font-size: 10px;
+  transition: none;
+}
+
+.window-buttons button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.window-buttons .close:hover:not(:disabled) {
+  background: #e81123;
+  color: #fff;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: 12px;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.nav-item {
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--muted);
+}
+
+.nav-item:hover:not(:disabled) {
+  border-color: transparent;
+  color: var(--text);
+}
+
+.nav-item[aria-current="page"] {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.count {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.nav-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding-left: 12px;
+}
+
+.nav-heading h2 {
+  color: var(--faint);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.nav-playlists {
+  flex: 1;
+  min-height: 0;
+  /* Leaves room for focus outlines, which scrolling areas would cut off. */
+  margin: 0 -4px;
+  padding: 4px;
+  overflow-y: auto;
+}
+
+.nav-playlists .hint {
+  padding: 4px 12px;
+}
+
+.top-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 28px 8px;
+  color: var(--faint);
+}
+
+.top-bar input {
+  color: var(--text);
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 8px 28px;
+  padding: 12px 16px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 16px 28px;
+}
+
+.page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.search {
+  position: relative;
+  width: 200px;
+}
+
+.search .icon {
+  position: absolute;
+  top: 9px;
+  left: 10px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.search input:not([type="range"]) {
+  padding-left: 36px;
+}
+
+.empty {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.empty .icon {
+  width: 44px;
+  height: 44px;
+  color: var(--faint);
+}
+
+.empty h2 {
+  color: var(--text);
+}
+
+/* Song lists */
+
+.track-scroller {
+  flex: 1;
+  min-height: 0;
+  padding: 0 20px;
+  overflow-y: auto;
+}
+
+.track-list {
+  position: relative;
+}
+
+.track {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 8px;
+  border-radius: var(--radius);
+}
+
+.track:hover,
+.track:focus-within {
+  background: var(--panel);
+}
+
+/* The playing song has a lighter row, since there is no accent color. */
+.track[aria-current="true"] {
+  background: var(--raised);
+}
+
+.track[aria-current="true"] .track-title {
+  font-weight: 650;
+}
+
+.track.missing .track-title,
+.track.missing .artwork {
+  opacity: 0.5;
+}
+
+.track.drop-before {
+  box-shadow: 0 -2px var(--text);
+}
+
+.track.drop-after {
+  box-shadow: 0 2px var(--text);
+}
+
+.track-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.track-title,
+.track-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-title {
+  font-weight: 550;
+}
+
+.track-artist {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.track-time {
+  min-width: 48px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.badge {
+  margin-right: 8px;
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.artwork {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--faint);
+}
+
+.artwork img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.art-button {
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+  border-radius: var(--radius);
+}
+
+.art-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 65%);
+  opacity: 0;
+}
+
+.track:hover .art-overlay,
+.art-button:focus-visible .art-overlay {
+  opacity: 1;
+}
+
+/* Downloads and settings */
+
+.downloads {
+  flex: 1;
+  min-height: 0;
+  padding: 0 28px 16px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.download {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 64px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.download-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.download-state {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.download-state.failed {
+  color: var(--danger);
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin-top: 8px;
+  accent-color: var(--accent);
+}
+
+.settings-body {
+  display: grid;
+  align-content: start;
+  gap: 28px;
+  min-height: 0;
+  padding: 0 28px 28px;
+  overflow-y: auto;
+}
+
+.settings-body > section {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-width: 640px;
+}
+
+.shortcuts div {
+  display: flex;
+  padding: 4px 0;
+}
+
+.shortcuts dt {
+  width: 190px;
+  color: var(--muted);
+}
+
+/* Player */
+
+.player {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 1.5fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 24px;
+  padding: 0 20px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.now-playing {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.now-playing .artwork {
+  width: 56px;
+  height: 56px;
+}
+
+.transport {
+  display: grid;
+  gap: 4px;
+}
+
+.transport-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.play-button {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.play-button:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-hover);
+}
+
+.repeat {
+  position: relative;
+}
+
+.repeat-one {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.seek {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.seek .slider {
+  flex: 1;
+}
+
+/* The seek bar, which Hush draws itself. It looks like the volume slider. */
+.slider {
+  --fill: 0%;
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 16px;
+  min-width: 0;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.slider[aria-disabled="true"] {
+  cursor: default;
+}
+
+.slider:focus-visible {
+  outline: none;
+}
+
+.slider-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--muted) var(--fill), var(--line-strong) var(--fill));
+}
+
+.slider-thumb {
+  position: absolute;
+  left: calc(var(--fill) - 6px);
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.slider:not([aria-disabled="true"]):hover .slider-track,
+.slider.dragging .slider-track,
+.slider:focus-visible .slider-track {
+  background: linear-gradient(to right, var(--text) var(--fill), var(--line-strong) var(--fill));
+}
+
+.slider:not([aria-disabled="true"]):hover .slider-thumb,
+.slider.dragging .slider-thumb,
+.slider:focus-visible .slider-thumb {
+  opacity: 1;
+}
+
+.seek span {
+  min-width: 36px;
+  text-align: center;
+}
+
+.volume {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.volume input {
+  width: 110px;
+}
+
+/* Dialogs, menus and messages */
+
+dialog {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 60%);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 70%);
+}
+
+dialog form {
+  display: grid;
+  gap: 16px;
+}
+
+dialog h2 {
+  overflow-wrap: anywhere;
+}
+
+dialog label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+}
+
+dialog label input {
+  color: var(--text);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.choices {
+  display: grid;
+  gap: 4px;
+}
+
+.choices button {
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 42px;
+  border-radius: var(--radius);
+}
+
+.choices button:hover:not(:disabled) {
+  border-color: transparent;
+}
+
+.menu {
+  position: fixed;
+  z-index: 10;
+  display: grid;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 60%);
+}
+
+.menu button {
+  justify-content: flex-start;
+  border-radius: var(--radius);
+  background: none;
+}
+
+.menu button:hover:not(:disabled) {
+  border-color: transparent;
+}
+
+.danger-text {
+  color: var(--danger);
+}
+
+.toasts {
+  position: fixed;
+  right: 20px;
+  bottom: 108px;
+  z-index: 20;
+  display: grid;
+  gap: 8px;
+  width: min(400px, calc(100vw - 40px));
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 60%);
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+}
+
+.toast.error {
+  border-color: var(--danger);
+}
+
+@media (max-width: 960px) {
+  .app {
+    grid-template-columns: 190px minmax(0, 1fr);
+  }
+
+  .player {
+    gap: 12px;
+  }
+
+  .volume input {
+    width: 80px;
+  }
+}

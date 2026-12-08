@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Original Hush icon: a crescent moon with three quiet sound bars, in black and white. -->
+  <rect x="16" y="16" width="992" height="992" rx="216" fill="#000" stroke="#3a3a3a" stroke-width="32"/>
+  <path d="M520 208a304 304 0 1 0 284 412A248 248 0 0 1 520 208Z" fill="#ededed"/>
+  <g fill="#ededed">
+    <rect x="624" y="336" width="48" height="152" rx="24"/>
+    <rect x="712" y="288" width="48" height="248" rx="24"/>
+    <rect x="800" y="356" width="48" height="112" rx="24"/>
+  </g>
+</svg>

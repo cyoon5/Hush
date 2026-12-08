@@ -1,0 +1,41 @@
+# Dependencies and build output
+node_modules/
+dist/
+target/
+src-tauri/gen/schemas/
+*.tsbuildinfo
+
+# Downloaded tools (fetched by scripts/fetch-tools.ps1)
+src-tauri/binaries/
+*.exe
+
+# Media, playlists and local data
+*.mp3
+*.m4a
+*.webm
+*.opus
+*.m3u8
+.hush-tmp/
+*.partial/
+*.db
+*.db-shm
+*.db-wal
+
+# Local configuration and secrets
+.cargo/config.toml
+.claude/settings.local.json
+.env
+.env.*
+!.env.example
+*.pfx
+*.pem
+*.key
+
+# Logs, editors and Windows
+*.log
+.vs/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,514 @@
+//! Keeps the database, MP3 files and artwork in step with each other.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use hush_core::jobs::NewTrack;
+use hush_core::library::Track;
+use hush_core::Db;
+use serde::Serialize;
+
+use crate::download::media;
+use crate::download::process::CancelToken;
+use crate::download::tools::Tools;
+use crate::error::{Error, Result};
+use crate::files::{self, LibraryFolder, LibraryStatus};
+
+/// How much a replacement file's length can differ from the original song's.
+const MAX_LENGTH_DIFFERENCE_MS: i64 = 2000;
+
+pub struct Library {
+    pub db: Db,
+    pub folder: LibraryFolder,
+    pub tools: Tools,
+    pub art_dir: PathBuf,
+    /// Only one thread may change existing MP3s at a time.
+    changing_files: Mutex<()>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTrack {
+    #[serde(flatten)]
+    track: Track,
+    missing: bool,
+}
+
+#[derive(Serialize)]
+pub struct LibraryView {
+    folder: LibraryStatus,
+    tracks: Vec<LibraryTrack>,
+}
+
+impl Library {
+    pub fn new(db: Db, folder: LibraryFolder, tools: Tools, data_dir: &Path) -> Self {
+        Self {
+            db,
+            folder,
+            tools,
+            art_dir: data_dir.join("art"),
+            changing_files: Mutex::new(()),
+        }
+    }
+
+    /// The small cover image shown in the app. `track_id` must be a valid ID.
+    pub fn art_path(&self, track_id: &str) -> PathBuf {
+        self.art_dir.join(format!("{track_id}.jpg"))
+    }
+
+    pub fn view(&self) -> Result<LibraryView> {
+        let tracks = self.db.tracks()?;
+        let mut folder = self.folder.status();
+        let mut names = None;
+        if let LibraryStatus::Ready(path) = &folder {
+            match files::existing_names(path) {
+                Ok(found) => names = Some(found),
+                // The drive may have been disconnected after the status check.
+                Err(_) => folder = LibraryStatus::Unavailable(path.clone()),
+            }
+        }
+        let tracks = tracks
+            .into_iter()
+            .map(|track| LibraryTrack {
+                // If the whole folder is unavailable, the UI shows one error instead of
+                // marking every song as missing.
+                missing: names
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&track.filename.to_lowercase())),
+                track,
+            })
+            .collect();
+        Ok(LibraryView { folder, tracks })
+    }
+
+    /// Returns a song's MP3 path if the file is available.
+    pub fn track_file(&self, track_id: &str) -> Result<(Track, PathBuf)> {
+        let track = self.db.track(track_id)?;
+        let path = self.folder.get()?.join(&track.filename);
+        if !path.is_file() {
+            return Err(Error::msg(format!(
+                "The MP3 for “{}” is missing. Use “Find file” to choose it again.",
+                track.title
+            )));
+        }
+        Ok((track, path))
+    }
+
+    pub fn edit(&self, track_id: &str, title: &str, artist: &str) -> Result<()> {
+        self.db.edit_track(track_id, title, artist)?;
+        // The edit is already saved. If the MP3 can't be updated yet, Hush tries again later.
+        self.save_pending_tags();
+        Ok(())
+    }
+
+    /// Updates the tags of any MP3s that don't match the database. Files that are in use or
+    /// missing are left for next time.
+    pub fn save_pending_tags(&self) {
+        let _guard = self
+            .changing_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tracks = match self.db.tracks_with_dirty_tags() {
+            Ok(tracks) if !tracks.is_empty() => tracks,
+            Ok(_) => return,
+            Err(error) => return crate::log::log!("couldn't check for unsaved tags: {error}"),
+        };
+        let Ok(folder) = self.folder.get() else {
+            return;
+        };
+        for track in tracks {
+            if let Err(error) = self.save_tags(&folder, &track) {
+                crate::log::log!("will save tags for {} later: {error}", track.id);
+            }
+        }
+    }
+
+    /// Changes a copy, checks it, then replaces the original.
+    fn save_tags(&self, folder: &Path, track: &Track) -> Result<()> {
+        let path = folder.join(&track.filename);
+        let copy = files::temp_file(folder, "edit", &track.id)?;
+        let result = (|| {
+            std::fs::copy(&path, &copy)?;
+            media::write_tags(&copy, &track.title, &track.artist, None, None)?;
+            media::check_mp3(&self.tools, &copy, &CancelToken::default())?;
+            sync(&copy)?;
+            let size = copy.metadata()?.len() as i64;
+            std::fs::rename(&copy, &path)?;
+            self.db.tags_saved(&track.id, track.revision, size)?;
+            Ok(())
+        })();
+        let _ = files::remove_file_if_present(&copy);
+        result
+    }
+
+    /// Adds MP3s in the library folder that aren't songs yet, such as songs whose library data
+    /// was lost. Files are never changed, moved or renamed. Returns how many were added.
+    pub fn import_new_files(&self) -> Result<usize> {
+        let _guard = self
+            .changing_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let folder = self.folder.get()?;
+        let known: std::collections::HashSet<String> = self
+            .db
+            .tracks()?
+            .into_iter()
+            .map(|t| t.filename.to_lowercase())
+            .collect();
+        let mut added = 0;
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            let Some(filename) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let is_mp3 = Path::new(&filename)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+            if !is_mp3 || filename.starts_with('.') || known.contains(&filename.to_lowercase()) {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            match self.import_file(&folder, &filename) {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(error) => crate::log::log!("didn't add {filename}: {error}"),
+            }
+        }
+        if added > 0 {
+            crate::log::log!("added {added} MP3s that were already in the library folder");
+        }
+        Ok(added)
+    }
+
+    fn import_file(&self, folder: &Path, filename: &str) -> Result<bool> {
+        let path = folder.join(filename);
+        let duration_ms = media::check_mp3(&self.tools, &path, &CancelToken::default())?;
+        let size = path.metadata()?.len() as i64;
+        let tags = media::read_tags(&path);
+        let (guessed_artist, guessed_title) = names_from_filename(filename);
+        let has_tags = !tags.title.trim().is_empty();
+        let (title, artist) = if has_tags {
+            (tags.title, tags.artist)
+        } else {
+            (guessed_title, guessed_artist)
+        };
+        let youtube_id = tags
+            .source_url
+            .and_then(|url| hush_core::youtube::parse_video_id(&url).ok());
+        let id = uuid::Uuid::new_v4().to_string();
+        if let Some(cover) = tags.cover {
+            // A song without artwork is better than one that isn't added.
+            if let Err(error) = self.save_small_art(folder, &id, &cover) {
+                crate::log::log!("no artwork for {filename}: {error}");
+            }
+        }
+        let track = NewTrack {
+            id: id.clone(),
+            title,
+            artist,
+            duration_ms,
+            filename: filename.to_string(),
+            size,
+        };
+        let added = self.db.import_track(&track, youtube_id.as_deref());
+        if !matches!(added, Ok(true)) {
+            let _ = files::remove_file_if_present(&self.art_path(&id));
+        }
+        Ok(added?)
+    }
+
+    fn save_small_art(&self, folder: &Path, track_id: &str, cover: &[u8]) -> Result<()> {
+        let original = files::temp_file(folder, "art", track_id)?.with_extension("img");
+        let large = original.with_extension("jpg");
+        let result = (|| {
+            std::fs::write(&original, cover)?;
+            std::fs::create_dir_all(&self.art_dir)?;
+            media::make_artwork(
+                &self.tools,
+                &original,
+                &large,
+                &self.art_path(track_id),
+                &CancelToken::default(),
+            )
+        })();
+        let _ = files::remove_file_if_present(&original);
+        let _ = files::remove_file_if_present(&large);
+        result
+    }
+
+    /// Permanently deletes a song and its MP3. If the MP3 can't be deleted, the song stays in
+    /// the library. The player must not be using the file.
+    pub fn delete(&self, track_id: &str) -> Result<()> {
+        let _guard = self
+            .changing_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let track = self.db.track(track_id)?;
+        let folder = self.folder.get()?;
+        files::remove_file_if_present(&folder.join(&track.filename))?;
+        self.db.delete_track(track_id)?;
+        let _ = files::remove_file_if_present(&self.art_path(track_id));
+        Ok(())
+    }
+
+    /// Restores a missing MP3 by copying `chosen` to its original filename. `chosen` isn't
+    /// changed.
+    pub fn restore_file(&self, track_id: &str, chosen: &Path) -> Result<()> {
+        let _guard = self
+            .changing_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let track = self.db.track(track_id)?;
+        let folder = self.folder.get()?;
+        let destination = folder.join(&track.filename);
+        if destination.exists() {
+            return Err(Error::msg("This song's MP3 is already in your library."));
+        }
+        let copy = files::temp_file(&folder, "find", &track.id)?;
+        let result = (|| {
+            std::fs::copy(chosen, &copy)?;
+            // Copying a read-only file also makes the copy read-only.
+            let mut permissions = copy.metadata()?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // Only affects Unix.
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&copy, permissions)?;
+
+            let length = media::check_mp3(&self.tools, &copy, &CancelToken::default())?;
+            if (length - track.duration_ms).abs() > MAX_LENGTH_DIFFERENCE_MS {
+                return Err(Error::msg(
+                    "That MP3's length doesn't match this song. Choose the original file.",
+                ));
+            }
+            sync(&copy)?;
+            let size = copy.metadata()?.len() as i64;
+            files::move_new(&copy, &destination)?;
+            self.db.file_restored(&track.id, size)?;
+            Ok(())
+        })();
+        let _ = files::remove_file_if_present(&copy);
+        result
+    }
+}
+
+/// Guesses the artist and title from names like "Artist - Title [a1b2c3d4].mp3".
+fn names_from_filename(filename: &str) -> (String, String) {
+    let stem = Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = match stem.rsplit_once(" [") {
+        Some((name, id))
+            if id.len() == 9
+                && id.ends_with(']')
+                && id[..8].chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            name.to_string()
+        }
+        _ => stem,
+    };
+    match stem.split_once(" - ") {
+        Some((artist, title)) if !artist.trim().is_empty() && !title.trim().is_empty() => {
+            (artist.trim().to_string(), title.trim().to_string())
+        }
+        _ => (String::new(), stem.trim().to_string()),
+    }
+}
+
+fn sync(path: &Path) -> Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(file.sync_all()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::process;
+    use crate::download::tools::tests::fake_tools;
+    use hush_core::jobs::NewTrack;
+    use lofty::prelude::*;
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        library: Library,
+        mp3: PathBuf,
+    }
+
+    /// A library with one two-second song, "t1".
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let tools = fake_tools(&data);
+        let db = Db::open_in_memory().unwrap();
+        let folder_path = dir.path().join("Library");
+        let folder = LibraryFolder::load(&db, Some(folder_path.clone())).unwrap();
+        let library = Library::new(db, folder, tools, &data);
+
+        let mp3 = folder_path.join("Song [t1].mp3");
+        make_mp3(&library, 2, &mp3);
+        let job = library.db.enqueue("video000001").unwrap();
+        library.db.claim_next_job().unwrap();
+        let track = NewTrack {
+            id: "t1".into(),
+            title: "Song".into(),
+            artist: String::new(),
+            duration_ms: 2000,
+            filename: "Song [t1].mp3".into(),
+            size: 1,
+        };
+        library.db.begin_finalizing(&job, &track).unwrap();
+        library.db.finish_job(&job).unwrap();
+        Setup { dir, library, mp3 }
+    }
+
+    fn make_mp3(library: &Library, seconds: u32, path: &Path) {
+        let mut ffmpeg = std::process::Command::new(library.tools.path("ffmpeg"));
+        ffmpeg
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("sine=duration={seconds}"));
+        process::output(ffmpeg.arg(path), &CancelToken::default()).unwrap();
+    }
+
+    fn title(path: &Path) -> Option<String> {
+        let file = lofty::read_from_path(path).unwrap();
+        let tag = file.primary_tag()?;
+        tag.title().map(|t| t.into_owned())
+    }
+
+    fn missing(library: &Library) -> bool {
+        library.view().unwrap().tracks[0].missing
+    }
+
+    #[test]
+    fn edits_update_the_mp3() {
+        let s = setup();
+        s.library.edit("t1", "새 제목", "Artist").unwrap();
+        assert_eq!(title(&s.mp3).as_deref(), Some("새 제목"));
+        assert!(s.library.db.tracks_with_dirty_tags().unwrap().is_empty());
+        let size = s.library.db.track("t1").unwrap().size;
+        assert_eq!(s.mp3.metadata().unwrap().len() as i64, size);
+    }
+
+    #[test]
+    fn edits_wait_until_the_file_is_available() {
+        let s = setup();
+        let elsewhere = s.dir.path().join("moved.mp3");
+        std::fs::rename(&s.mp3, &elsewhere).unwrap();
+        s.library.edit("t1", "Later", "").unwrap();
+        assert_eq!(s.library.db.track("t1").unwrap().title, "Later");
+
+        std::fs::rename(&elsewhere, &s.mp3).unwrap();
+        s.library.save_pending_tags();
+        assert_eq!(title(&s.mp3).as_deref(), Some("Later"));
+    }
+
+    #[test]
+    fn missing_files_can_be_found_again() {
+        let s = setup();
+        assert!(!missing(&s.library));
+        let elsewhere = s.dir.path().join("renamed by me.mp3");
+        std::fs::rename(&s.mp3, &elsewhere).unwrap();
+        assert!(missing(&s.library));
+        assert!(s.library.track_file("t1").is_err());
+
+        let wrong = s.dir.path().join("wrong.mp3");
+        make_mp3(&s.library, 9, &wrong);
+        assert!(s.library.restore_file("t1", &wrong).is_err());
+        assert!(!s.mp3.exists());
+
+        s.library.restore_file("t1", &elsewhere).unwrap();
+        assert!(s.library.track_file("t1").is_ok());
+        assert!(elsewhere.is_file(), "the chosen file must be kept");
+        assert!(
+            s.library.restore_file("t1", &elsewhere).is_err(),
+            "an existing file must never be replaced"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_folder_does_not_change_any_songs() {
+        let s = setup();
+        let folder = s.dir.path().join("Library");
+        std::fs::rename(&folder, s.dir.path().join("Offline")).unwrap();
+        let view = s.library.view().unwrap();
+        assert_eq!(view.folder, LibraryStatus::Unavailable(folder));
+        assert!(!view.tracks[0].missing);
+        assert!(s.library.delete("t1").is_err());
+        assert!(s.library.db.track("t1").is_ok());
+    }
+
+    #[test]
+    fn mp3s_already_in_the_folder_are_added_once() {
+        let s = setup();
+        let folder = s.dir.path().join("Library");
+        let found = folder.join("Some Artist - A Song [0123abcd].mp3");
+        make_mp3(&s.library, 3, &found);
+        media::write_tags(
+            &found,
+            "Tagged title",
+            "",
+            None,
+            Some("https://www.youtube.com/watch?v=video000009"),
+        )
+        .unwrap();
+        let untagged = folder.join("Other - Name [0123abcd].mp3");
+        make_mp3(&s.library, 1, &untagged);
+        let before = std::fs::read(&found).unwrap();
+        std::fs::write(folder.join("broken.mp3"), "not audio").unwrap();
+        std::fs::write(folder.join("notes.txt"), "keep me").unwrap();
+
+        assert_eq!(s.library.import_new_files().unwrap(), 2);
+        assert_eq!(
+            s.library.import_new_files().unwrap(),
+            0,
+            "files are only added once"
+        );
+        assert_eq!(
+            std::fs::read(&found).unwrap(),
+            before,
+            "files aren't changed"
+        );
+        assert!(folder.join("broken.mp3").exists() && folder.join("notes.txt").exists());
+
+        let tracks = s.library.db.tracks().unwrap();
+        let by_file = |name: &str| tracks.iter().find(|t| t.filename == name).unwrap();
+        let tagged = by_file("Some Artist - A Song [0123abcd].mp3");
+        assert_eq!(
+            (tagged.title.as_str(), tagged.artist.as_str()),
+            ("Tagged title", "")
+        );
+        assert_eq!(tagged.youtube_id, "video000009");
+        assert!((2900..3200).contains(&tagged.duration_ms));
+        let guessed = by_file("Other - Name [0123abcd].mp3");
+        assert_eq!(
+            (guessed.title.as_str(), guessed.artist.as_str()),
+            ("Name", "Other")
+        );
+        assert_eq!(tracks.len(), 3);
+    }
+
+    #[test]
+    fn names_come_from_hush_filenames() {
+        let names = |f: &str| names_from_filename(f);
+        assert_eq!(
+            names("A - B - C [a1b2c3d4].mp3"),
+            ("A".into(), "B - C".into())
+        );
+        assert_eq!(
+            names("Just a title.mp3"),
+            ("".into(), "Just a title".into())
+        );
+        assert_eq!(names("Song [live].mp3"), ("".into(), "Song [live]".into()));
+    }
+
+    #[test]
+    fn deleting_removes_only_that_song() {
+        let s = setup();
+        let other = s.mp3.with_file_name("other.mp3");
+        std::fs::write(&other, "mine").unwrap();
+        s.library.delete("t1").unwrap();
+        assert!(!s.mp3.exists() && other.exists());
+        assert!(s.library.db.tracks().unwrap().is_empty());
+    }
+}

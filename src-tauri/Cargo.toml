@@ -1,0 +1,36 @@
+[package]
+name = "hush"
+description = "Hush desktop music player"
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
+
+[dependencies]
+hush-core = { path = "../crates/hush-core" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tauri = { version = "=2.13.0", features = [] }
+tauri-plugin-dialog = "=2.9.0"
+lofty = "=0.25.5"
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "symphonia-mp3"] }
+souvlaki = "=0.9.3"
+thiserror = "=2.0.21"
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Already used by Tauri. Needed here for job objects, which stop a tool's child processes too.
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
