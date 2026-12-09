@@ -9,6 +9,10 @@ Hush is an offline desktop music player for Windows, built with Tauri, Rust and 
 - **Playback:** Supports shuffle, repeat, a persistent playback queue, keyboard shortcuts and Windows media keys.
 - **Audio downloads:** Accepts links and saves their audio as MP3 files using [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
+## How it was built
+
+Hush was built mostly with AI coding agents. I chose the stack and overall direction, and I'm using it to learn how to work with agents on a larger project. It was developed privately before I published it, so the commit history is short; new changes will be committed incrementally.
+
 ## Responsible use
 
 Only save content that you own or have permission to download. Many sites, including YouTube, restrict downloading in their terms of service, and you're responsible for following them. Hush doesn't use browser cookies, bypass DRM or download whole playlists. This project isn't affiliated with YouTube or Google.
@@ -71,8 +75,6 @@ Before sharing the installer, read `src-tauri/licenses/README.txt`.
 - `src-tauri/src/download`: yt-dlp, FFmpeg, tags and download recovery
 - `src-tauri/src/audio`: audio output, playback and Windows media controls
 - `src-tauri/src/library.rs`: changes to MP3 files
-
-Exporting music to a phone isn't built yet.
 
 ## License
 
