@@ -1,4 +1,7 @@
 //! Plays one MP3 at a time on the default audio device.
+//!
+//! The device is only open while music plays. An open device keeps sending audio, even
+//! silence, and Windows won't sleep while it does.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -37,7 +40,9 @@ pub struct DeviceOutput {
     player: Option<Player>,
     device: Option<MixerDeviceSink>,
     device_lost: Arc<AtomicBool>,
-    /// Where the current player started in the song.
+    /// The loaded song, kept while paused so it can be opened again.
+    path: Option<PathBuf>,
+    /// Where the current player started in the song, or where the song is paused.
     start: Duration,
     volume: f32,
 }
@@ -89,33 +94,39 @@ fn open_at(path: &Path, position: Duration) -> Result<impl Source + Send + 'stat
 
 impl Output for DeviceOutput {
     fn load(&mut self, path: &Path, position: Duration, play: bool) -> Result<(), OutputError> {
-        let path = PathBuf::from(path);
-        let source = open_at(&path, position)?;
-        self.player = None;
+        // Checks the file now, even when paused, so a bad file is reported straight away.
+        let source = open_at(path, position)?;
+        self.close();
+        self.path = Some(path.to_path_buf());
+        self.start = position;
+        if !play {
+            return Ok(());
+        }
         let volume = self.volume;
         let player = Player::connect_new(self.open_device()?.mixer());
-        // Set these before adding the song so it can't start too loud or when paused.
+        // Set before adding the song so it can't start too loud.
         player.set_volume(loudness(volume));
-        if !play {
-            player.pause();
-        }
         player.append(source);
         self.player = Some(player);
-        self.start = position;
         Ok(())
     }
 
     fn unload(&mut self) {
-        self.player = None;
+        self.close();
+        self.path = None;
         self.start = Duration::ZERO;
     }
 
     fn set_playing(&mut self, playing: bool) {
-        if let Some(player) = &self.player {
-            if playing {
-                player.play();
-            } else {
-                player.pause();
+        if !playing {
+            self.start = self.position();
+            self.close();
+        } else if self.player.is_none() {
+            if let Some(path) = self.path.clone() {
+                if self.load(&path, self.start, true).is_err() {
+                    // The engine loads the song again and reports what went wrong.
+                    self.device_lost.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -139,10 +150,17 @@ impl Output for DeviceOutput {
     fn take_device_lost(&mut self) -> bool {
         let lost = self.device_lost.swap(false, Ordering::SeqCst);
         if lost {
-            self.player = None;
-            self.device = None;
+            self.close();
         }
         lost
+    }
+}
+
+impl DeviceOutput {
+    /// Stops the song and closes the audio device, so Windows can sleep.
+    fn close(&mut self) {
+        self.player = None;
+        self.device = None;
     }
 }
 
@@ -177,6 +195,38 @@ mod tests {
         assert!((9.8..10.3).contains(&remaining), "{remaining} seconds left");
         // Debug builds are much slower than the released app.
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn the_audio_device_is_closed_unless_music_is_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = fake_tools(&dir.path().join("data"));
+        let mp3 = dir.path().join("song.mp3");
+        let mut ffmpeg = std::process::Command::new(tools.path("ffmpeg"));
+        ffmpeg.args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=30"]);
+        ffmpeg.args(["-b:a", "192k"]).arg(&mp3);
+        process::output(&mut ffmpeg, &CancelToken::default()).unwrap();
+
+        let mut output = DeviceOutput::default();
+        output.load(&mp3, Duration::from_secs(12), false).unwrap();
+        assert!(
+            output.device.is_none(),
+            "a paused song doesn't open the device"
+        );
+        assert_eq!(output.position(), Duration::from_secs(12));
+        assert!(!output.finished());
+
+        // Pausing remembers the position and closes the device. Machines without sound
+        // can't play, so the rest only runs where a device opens.
+        output.set_playing(true);
+        if output.device.is_some() {
+            output.set_playing(false);
+            assert!(output.device.is_none());
+            assert!(output.position() >= Duration::from_secs(12));
+        }
+        output.unload();
+        assert!(output.device.is_none());
+        assert_eq!(output.position(), Duration::ZERO);
     }
 
     #[test]
