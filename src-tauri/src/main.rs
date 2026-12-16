@@ -8,6 +8,7 @@ mod error;
 mod files;
 mod library;
 mod log;
+mod taskbar;
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -145,6 +146,7 @@ fn set_up(app: &App) -> Result<()> {
     // The window is created last, so everything the UI asks for is already available.
     let window = create_window(app)?;
     connect_media_controls(app, &window, &controls, data_dir);
+    connect_taskbar(app, &window);
     Ok(())
 }
 
@@ -218,6 +220,10 @@ fn start_player(app: &App, library: Arc<Library>, data_dir: &Path) -> Result<Sha
                 playing,
                 position,
             } => {
+                // The taskbar buttons belong to the window, which is on the main thread.
+                let has_song = track.is_some();
+                let _ =
+                    app_handle.run_on_main_thread(move || taskbar::set_state(playing, has_song));
                 if let Ok(mut controls) = notify_controls.lock() {
                     if let Some(controls) = controls.as_mut() {
                         let cover = track.as_ref().map(|t| notify_library.art_path(&t.id));
@@ -233,6 +239,23 @@ fn start_player(app: &App, library: Arc<Library>, data_dir: &Path) -> Result<Sha
     })?;
     app.manage(player);
     Ok(controls)
+}
+
+/// Adds previous, play/pause and next buttons to the taskbar preview. Music still works without
+/// them.
+fn connect_taskbar(app: &App, window: &WebviewWindow) {
+    let player = app.state::<PlayerHandle>().inner().clone();
+    let connected = window
+        .hwnd()
+        .map_err(|e| e.to_string())
+        .and_then(|hwnd| taskbar::connect(hwnd.0, player.clone()));
+    match connected {
+        // Shows whether a song is playing.
+        Ok(()) => {
+            let _ = player.send(Command::SetUiVisible(true));
+        }
+        Err(error) => log!("taskbar buttons aren't available: {error}"),
+    }
 }
 
 /// Music still works if the Windows media controls don't.
