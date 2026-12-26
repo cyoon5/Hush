@@ -175,6 +175,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
+    /** Stops the music when the app is swiped away. Leaving it open in the background doesn't. */
+    override fun onTaskRemoved(rootIntent: Intent?) = pauseAllPlayersAndStopSelf()
+
     override fun onDestroy() {
         scope.cancel()
         session?.run {
