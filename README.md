@@ -1,16 +1,22 @@
 # Hush
 
-Hush is a music player for Windows. It plays the MP3s in a folder on your PC, organizes them into playlists, and can save the audio from a YouTube link as a new MP3.
+Hush is a music player for Windows with a companion Android app. It plays the MP3s in a folder on your PC, organizes them into playlists, and can save the audio from a YouTube link as a new MP3. The phone app copies your songs, playlists and likes over your home Wi-Fi, so you can listen anywhere.
 
-Your music and library data stay on your PC. There are no accounts, ads or subscriptions, and only downloading needs an internet connection.
+Your music and library data stay on your own devices.
 
 ![Hush library with a song playing](docs/screenshots/library.png)
 
 ![A Hush playlist](docs/screenshots/playlist.png)
 
+### On your phone
+
+![The phone app's library, a playlist and the full-screen player](docs/screenshots/phone.png)
+
 <sub>Screenshots use made-up songs and generated cover art.</sub>
 
 ## Features
+
+### Windows app
 
 - **Library:** Finds the MP3s in your music folder and reads their title, artist and cover art. Search, like, edit and delete songs. Editing a title also renames its file.
 - **Playlists:** Create and rename playlists, and change the order of their songs. A song can be in several playlists.
@@ -19,22 +25,32 @@ Your music and library data stay on your PC. There are no accounts, ads or subsc
 - **Downloads:** Paste a YouTube link to save its audio as a 192 kbps MP3 with its title, artist and cover art. Two downloads can run at once, and interrupted ones start again the next time you open Hush.
 - **Windows controls:** Media keys, the Windows media controls, and previous, play/pause and next buttons in the taskbar preview, which also shows the current song.
 
+### Android app
+
+- **Sync over Wi-Fi:** Copies new songs, playlists and likes from your PC, and removes songs you deleted there. It asks first if most of your songs would be removed.
+- **Works away from home:** Songs are stored on the phone, so they play without a connection.
+- **Likes go both ways:** Liking a song on the phone also likes it on the PC at the next sync.
+- **Player:** Background playback, a full-screen player, search, shuffle, repeat and the same balanced volume as the PC.
+- **Private connection:** Pair by scanning a QR code. Syncing is encrypted, and the phone only accepts the PC it was paired with.
+
 ## Tech stack
 
 | Part | Built with |
 |---|---|
-| Desktop app | [Tauri 2](https://tauri.app) |
-| Interface | React 19, TypeScript, Vite, Zustand, TanStack Virtual |
-| App logic | Rust |
+| Windows app | [Tauri 2](https://tauri.app) |
+| Windows interface | React 19, TypeScript, Vite, Zustand, TanStack Virtual |
+| Windows app logic | Rust |
 | Database | SQLite, through rusqlite |
 | Audio | rodio and Symphonia for playback, Lofty for MP3 tags |
 | Windows features | souvlaki for media controls, the `windows` crate for taskbar buttons |
 | Downloads | yt-dlp, Deno and FFmpeg |
-| Tests | cargo test, Vitest |
+| Android app | Kotlin, Jetpack Compose, Media3 |
+| Sync | HTTPS with TLS 1.3 through rustls, paired with a QR code |
+| Tests | cargo test, Vitest, JUnit |
 
 ## Architecture
 
-The React interface only shows things and sends requests. Rust does everything else: it plays audio, changes files, runs downloads and owns the database.
+On the PC, the React interface only shows things and sends requests. Rust does everything else: it plays audio, changes files, runs downloads and owns the database.
 
 ```mermaid
 flowchart TD
@@ -45,6 +61,7 @@ flowchart TD
     Files["MP3 files"]
     Audio["Audio thread<br/>rodio"]
     Tools["yt-dlp, Deno and FFmpeg"]
+    Phone["Android app<br/>android"]
 
     UI -- commands --> App
     App -- events --> UI
@@ -54,11 +71,14 @@ flowchart TD
     App --> Tools
     Audio -- reads --> Files
     Tools -- creates --> Files
+    Phone -- encrypted sync over Wi-Fi --> App
 ```
 
 - **Interface and Rust:** The interface calls Rust commands, all listed in `src/lib/api.ts`. Rust sends events back when the library, player or downloads change.
 - **Audio:** Playback runs on its own thread, so downloads and file changes don't interrupt it. The audio device is only open while music plays, which lets Windows sleep.
 - **Database:** SQLite stores songs, playlists, downloads and settings. The audio itself stays in normal MP3 files that other apps can play.
+- **Sync:** While phone sharing is on, the Rust app runs a small HTTPS server on your network. The phone gets the song list, compares it with what it has, and downloads only what's new.
+- **Pairing:** The QR code holds the PC's address, a secret code and the fingerprint of its certificate. The phone checks that fingerprint before it sends anything, so another device can't pretend to be your PC.
 - **Crash recovery:** Hush saves what it's about to do before it moves a download or updates an edited MP3. If it closes partway through, it finishes or retries the next time it opens.
 - **Core library:** `hush-core` holds the database, queue and filename rules. It doesn't depend on Tauri, so it can be tested without opening the app.
 
@@ -69,7 +89,18 @@ flowchart TD
 - `src-tauri/src/audio`: playback, volume balancing and Windows media controls
 - `src-tauri/src/download`: yt-dlp, FFmpeg, MP3 tags and download recovery
 - `src-tauri/src/library.rs`: adding, renaming, measuring and deleting MP3s
+- `src-tauri/src/sync.rs`: the server that shares songs with the phone
 - `src-tauri/src/taskbar.rs`: taskbar buttons
+- `android`: Android app
+
+## Connect your phone
+
+1. In Hush on your PC, open **Settings**, find **Phone** and click **Turn on**. If Windows Firewall asks, allow Hush.
+2. In the phone app, tap **Scan code** and scan the QR code on your PC.
+
+Both devices need to be on the same network, with Hush open on the PC. After that, the phone syncs each time you open the app, or when you tap **Sync**. Keep the QR code private, because it lets a phone copy your songs. **New code** disconnects phones that used the old one.
+
+If your PC's address changes, scan the code again.
 
 ## Where your data is stored
 
@@ -77,6 +108,7 @@ flowchart TD
 |---|---|
 | Songs | `Music\Hush\Library`, as normal MP3 files. If your Music folder is in OneDrive, Hush asks you to choose another folder. |
 | Song details, playlists, likes, queue, settings and small cover images | `%LOCALAPPDATA%\app.hush.player` |
+| Copies on your phone | The phone app's private storage. Uninstalling the app deletes them, but not the originals on your PC. |
 
 Use Hush to rename or delete songs. Each MP3 is named after its song, so changing a title also renames the file. If you move an MP3 yourself, Hush marks the song **Missing**. To add the MP3 back, open the song's menu and choose **Find file**.
 
@@ -95,6 +127,17 @@ pnpm tauri dev
 `fetch-tools.ps1` downloads pinned versions of yt-dlp, Deno and FFmpeg, then checks their SHA-256 hashes. These files aren't stored in Git.
 
 To use a separate test library, set `HUSH_TEST_DIR` to a folder before running `pnpm tauri dev`. Release builds ignore this setting.
+
+### Android app
+
+You need JDK 21, the Android SDK (platform 37) and Gradle 9. Set `ANDROID_HOME` to the SDK's folder, then run:
+
+```powershell
+cd android
+gradle :app:assembleDebug :app:testDebugUnitTest
+```
+
+The app is saved as `android/app/build/outputs/apk/debug/app-debug.apk`. It needs Android 10 or later.
 
 ### Checks
 
