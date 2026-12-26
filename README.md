@@ -1,6 +1,8 @@
 # Hush
 
-Hush is an offline desktop music player for Windows, built with Tauri, Rust and React. It manages a local MP3 library and provides music playback, playlists, likes, search, queue management and Windows media controls.
+Hush is a music player for Windows. It plays the MP3s in a folder on your PC, organizes them into playlists, and can save the audio from a YouTube link as a new MP3.
+
+Your music and library data stay on your PC. There are no accounts, ads or subscriptions, and only downloading needs an internet connection.
 
 ![Hush library with a song playing](docs/screenshots/library.png)
 
@@ -10,26 +12,71 @@ Hush is an offline desktop music player for Windows, built with Tauri, Rust and 
 
 ## Features
 
-- **Local library:** Automatically indexes MP3 files in the library folder, including their title, artist and cover art metadata.
-- **Playlists and likes:** Create and manage playlists, and reorder songs through drag and drop.
-- **Playback:** Supports shuffle, repeat, a persistent playback queue, keyboard shortcuts and Windows media keys.
-- **Balanced volume:** Measures each song's loudness and evens it out during playback, without changing the MP3s.
-- **Audio downloads:** Accepts links and saves their audio as MP3 files using [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- **Library:** Finds the MP3s in your music folder and reads their title, artist and cover art. Search, like, edit and delete songs. Editing a title also renames its file.
+- **Playlists:** Create and rename playlists, and change the order of their songs. A song can be in several playlists.
+- **Playback:** Shuffle, repeat one or all, and a queue that's still there after a restart.
+- **Balanced volume:** Measures how loud each song is and evens it out during playback. The MP3s aren't changed.
+- **Downloads:** Paste a YouTube link to save its audio as a 192 kbps MP3 with its title, artist and cover art. Two downloads can run at once, and interrupted ones start again the next time you open Hush.
+- **Windows controls:** Media keys, the Windows media controls, and previous, play/pause and next buttons in the taskbar preview, which also shows the current song.
 
-## How it was built
+## Tech stack
 
-Hush was built mostly with AI coding agents. I chose the stack and overall direction, and I'm using it to learn how to work with agents on a larger project. It was developed privately before I published it, so the commit history is short; new changes will be committed incrementally.
+| Part | Built with |
+|---|---|
+| Desktop app | [Tauri 2](https://tauri.app) |
+| Interface | React 19, TypeScript, Vite, Zustand, TanStack Virtual |
+| App logic | Rust |
+| Database | SQLite, through rusqlite |
+| Audio | rodio and Symphonia for playback, Lofty for MP3 tags |
+| Windows features | souvlaki for media controls, the `windows` crate for taskbar buttons |
+| Downloads | yt-dlp, Deno and FFmpeg |
+| Tests | cargo test, Vitest |
 
-## Responsible use
+## Architecture
 
-Only save content that you own or have permission to download. Many sites, including YouTube, restrict downloading in their terms of service, and you're responsible for following them. Hush doesn't use browser cookies, bypass DRM or download whole playlists. This project isn't affiliated with YouTube or Google.
+The React interface only shows things and sends requests. Rust does everything else: it plays audio, changes files, runs downloads and owns the database.
+
+```mermaid
+flowchart TD
+    UI["React interface<br/>src"]
+    App["Rust app<br/>src-tauri"]
+    Core["hush-core<br/>library, playlists and queue rules"]
+    DB[("SQLite<br/>hush.db")]
+    Files["MP3 files"]
+    Audio["Audio thread<br/>rodio"]
+    Tools["yt-dlp, Deno and FFmpeg"]
+
+    UI -- commands --> App
+    App -- events --> UI
+    App --> Core
+    Core --> DB
+    App --> Audio
+    App --> Tools
+    Audio -- reads --> Files
+    Tools -- creates --> Files
+```
+
+- **Interface and Rust:** The interface calls Rust commands, all listed in `src/lib/api.ts`. Rust sends events back when the library, player or downloads change.
+- **Audio:** Playback runs on its own thread, so downloads and file changes don't interrupt it. The audio device is only open while music plays, which lets Windows sleep.
+- **Database:** SQLite stores songs, playlists, downloads and settings. The audio itself stays in normal MP3 files that other apps can play.
+- **Crash recovery:** Hush saves what it's about to do before it moves a download or updates an edited MP3. If it closes partway through, it finishes or retries the next time it opens.
+- **Core library:** `hush-core` holds the database, queue and filename rules. It doesn't depend on Tauri, so it can be tested without opening the app.
+
+### Project layout
+
+- `src`: React interface
+- `crates/hush-core`: database, playlists, download queue, playback queue, link checks and filenames
+- `src-tauri/src/audio`: playback, volume balancing and Windows media controls
+- `src-tauri/src/download`: yt-dlp, FFmpeg, MP3 tags and download recovery
+- `src-tauri/src/library.rs`: adding, renaming, measuring and deleting MP3s
+- `src-tauri/src/taskbar.rs`: taskbar buttons
 
 ## Where your data is stored
 
 | Data | Location |
 |---|---|
-| Songs | `Music\Hush\Library`, as normal 192 kbps MP3s. If your Music folder is in OneDrive, Hush asks you to choose another folder. |
-| Playlists, likes, queue, settings and small cover images | `%LOCALAPPDATA%\app.hush.player` |
+| Songs | `Music\Hush\Library`, as normal MP3 files. If your Music folder is in OneDrive, Hush asks you to choose another folder. |
+| Song details, playlists, likes, queue, settings and small cover images | `%LOCALAPPDATA%\app.hush.player` |
 
 Use Hush to rename or delete songs. Each MP3 is named after its song, so changing a title also renames the file. If you move an MP3 yourself, Hush marks the song **Missing**. To add the MP3 back, open the song's menu and choose **Find file**.
 
@@ -74,14 +121,6 @@ pnpm tauri build
 The installer is saved in `target/release/bundle/nsis`. It isn't code-signed, so Windows may show a SmartScreen warning.
 
 Before sharing the installer, read `src-tauri/licenses/README.txt`.
-
-### Project layout
-
-- `src`: React interface. `src/lib/api.ts` lists every Rust command it can use.
-- `crates/hush-core`: database, playlists, download queue, playback queue, link checks and filenames. It doesn't depend on Tauri.
-- `src-tauri/src/download`: yt-dlp, FFmpeg, tags and download recovery
-- `src-tauri/src/audio`: audio output, playback and Windows media controls
-- `src-tauri/src/library.rs`: changes to MP3 files
 
 ## License
 
