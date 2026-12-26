@@ -1,8 +1,12 @@
 //! Shares the library with the Hush phone app over the home network.
 //!
-//! This is a small, read-only web server. It is off until the user turns it on, only answers
-//! devices on the same network, and only answers those that send the pairing code. Traffic isn't
-//! encrypted, so it's meant for a home network, not public Wi-Fi.
+//! This is a small web server. Apart from changing likes, it is read-only. It is off until the
+//! user turns it on, only answers devices on the same network, and only answers those that send
+//! the pairing code.
+//!
+//! Connections are encrypted with TLS. The PC makes its own certificate, and the QR code holds the
+//! certificate's fingerprint. The phone checks it before sending anything, so it only ever talks
+//! to this PC.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -11,14 +15,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hush_core::Db;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::library::Library;
 
-const PORT: u16 = 48710;
+pub const PORT: u16 = 48710;
 const ON_SETTING: &str = "phone_sharing";
 const CODE_SETTING: &str = "phone_code";
+const CERTIFICATE_SETTING: &str = "phone_certificate";
+const KEY_SETTING: &str = "phone_certificate_key";
 /// Leaves out letters and digits that look alike.
 const CODE_LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const CODE_LENGTH: usize = 12;
@@ -35,11 +43,23 @@ pub struct PhoneSharing {
     on: bool,
     /// Missing if the PC isn't on a network.
     address: Option<String>,
-    code: String,
+    /// Only present while sharing is on, because it lets a phone connect.
+    qr: Option<QrImage>,
 }
+
+/// A QR code as an SVG path, one unit per square.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QrImage {
+    size: usize,
+    path: String,
+}
+
+type OnChange = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Sharing {
     library: Arc<Library>,
+    /// Called after a phone changes the library.
+    on_change: OnChange,
     port: u16,
     running: Mutex<Option<Server>>,
 }
@@ -50,13 +70,14 @@ struct Server {
 }
 
 impl Sharing {
-    pub fn new(library: Arc<Library>) -> Self {
-        Self::on_port(library, PORT)
-    }
-
-    fn on_port(library: Arc<Library>, port: u16) -> Self {
+    pub fn new(
+        library: Arc<Library>,
+        port: u16,
+        on_change: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             library,
+            on_change: Arc::new(on_change),
             port,
             running: Mutex::new(None),
         }
@@ -73,11 +94,23 @@ impl Sharing {
     pub fn status(&self) -> Result<PhoneSharing> {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let port = running.as_ref().map(|server| server.address.port());
+        let address = local_address().map(|ip| format!("{ip}:{}", port.unwrap_or(self.port)));
+        let qr = match &address {
+            Some(address) if port.is_some() => Some(qr_image(&self.pairing_text(address)?)?),
+            _ => None,
+        };
         Ok(PhoneSharing {
             on: port.is_some(),
-            address: local_address().map(|ip| format!("{ip}:{}", port.unwrap_or(self.port))),
-            code: code(&self.library.db)?,
+            address,
+            qr,
         })
+    }
+
+    /// What the QR code says: where the PC is, the code, and how to recognize the PC.
+    fn pairing_text(&self, address: &str) -> Result<String> {
+        let db = &self.library.db;
+        let fingerprint = Identity::load(db)?.fingerprint();
+        Ok(format!("hush:1:{address}:{}:{fingerprint}", code(db)?))
     }
 
     pub fn set_on(&self, on: bool) -> Result<PhoneSharing> {
@@ -104,14 +137,16 @@ impl Sharing {
         }
         // Makes sure there is a code before anything can connect.
         code(&self.library.db)?;
+        let tls = Identity::load(&self.library.db)?.server_config()?;
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, self.port))
             .map_err(|e| Error::msg(format!("Hush couldn't start sharing with your phone. {e}")))?;
         let address = listener.local_addr()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let (library, stop) = (self.library.clone(), stopping.clone());
+        let on_change = self.on_change.clone();
         std::thread::Builder::new()
             .name("phone sharing".into())
-            .spawn(move || serve(&listener, &library, &stop))?;
+            .spawn(move || serve(&listener, &tls, &library, &on_change, &stop))?;
         *running = Some(Server { address, stopping });
         Ok(())
     }
@@ -134,6 +169,82 @@ fn local_address() -> Option<IpAddr> {
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// The certificate that proves to phones that this is the same PC they were paired with.
+struct Identity {
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl Identity {
+    /// Makes the certificate the first time, then keeps using it.
+    fn load(db: &Db) -> Result<Self> {
+        let saved = |name| Ok::<_, Error>(db.setting(name)?.as_deref().and_then(from_hex));
+        if let (Some(certificate), Some(key)) = (saved(CERTIFICATE_SETTING)?, saved(KEY_SETTING)?) {
+            return Ok(Self { certificate, key });
+        }
+        let made = rcgen::generate_simple_self_signed(vec!["hush".to_string()])
+            .map_err(|e| Error::msg(format!("Hush couldn't set up encryption. {e}")))?;
+        let identity = Self {
+            certificate: made.cert.der().to_vec(),
+            key: made.signing_key.serialize_der(),
+        };
+        db.set_setting(KEY_SETTING, &to_hex(&identity.key))?;
+        db.set_setting(CERTIFICATE_SETTING, &to_hex(&identity.certificate))?;
+        Ok(identity)
+    }
+
+    fn fingerprint(&self) -> String {
+        to_hex(ring::digest::digest(&ring::digest::SHA256, &self.certificate).as_ref())
+    }
+
+    fn server_config(self) -> Result<Arc<ServerConfig>> {
+        let provider = Arc::new(crypto());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .and_then(|builder| {
+                builder.with_no_client_auth().with_single_cert(
+                    vec![CertificateDer::from(self.certificate)],
+                    PrivatePkcs8KeyDer::from(self.key).into(),
+                )
+            })
+            .map_err(|e| Error::msg(format!("Hush couldn't set up encryption. {e}")))?;
+        Ok(Arc::new(config))
+    }
+}
+
+/// `rustls` recommends a different library that also protects against future quantum computers.
+/// That protects secrets that must last for decades, which isn't needed for a music library.
+#[allow(deprecated)]
+fn crypto() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() || text.is_empty() || !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn qr_image(text: &str) -> Result<QrImage> {
+    let qr = qrcode::QrCode::new(text).map_err(|e| Error::msg(e.to_string()))?;
+    let size = qr.width();
+    let mut path = String::new();
+    for (i, color) in qr.to_colors().into_iter().enumerate() {
+        if color == qrcode::Color::Dark {
+            path.push_str(&format!("M{} {}h1v1h-1z", i % size, i / size));
+        }
+    }
+    Ok(QrImage { size, path })
 }
 
 fn code(db: &Db) -> Result<String> {
@@ -160,17 +271,13 @@ fn random_code() -> String {
     code
 }
 
-/// Ignores dashes, spaces and capitalization, which are easy to get wrong when typing a code.
 fn same_code(a: &str, b: &str) -> bool {
-    let clean = |code: &str| -> Vec<u8> {
-        code.bytes()
-            .filter(u8::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_uppercase())
-            .collect()
-    };
-    let (a, b) = (clean(a), clean(b));
     // Always compares every character, so the time taken doesn't hint at the answer.
-    a.len() == b.len() && a.iter().zip(&b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |diff, (x, y)| diff | (x ^ y))
+            == 0
 }
 
 fn is_local(ip: IpAddr) -> bool {
@@ -180,7 +287,13 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-fn serve(listener: &TcpListener, library: &Arc<Library>, stopping: &AtomicBool) {
+fn serve(
+    listener: &TcpListener,
+    tls: &Arc<ServerConfig>,
+    library: &Arc<Library>,
+    on_change: &OnChange,
+    stopping: &AtomicBool,
+) {
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         if stopping.load(Ordering::SeqCst) {
@@ -199,10 +312,11 @@ fn serve(listener: &TcpListener, library: &Arc<Library>, stopping: &AtomicBool) 
             continue;
         }
         let (library, count) = (library.clone(), Closing(open.clone()));
+        let (tls, on_change) = (tls.clone(), on_change.clone());
         std::thread::spawn(move || {
             let _count = count;
             // Phones often disconnect partway through, so errors here are normal.
-            let _ = answer(stream, &library);
+            let _ = connect(stream, tls, &library, &on_change);
         });
     }
 }
@@ -222,7 +336,7 @@ struct Request {
     code: String,
 }
 
-fn read_request(stream: &TcpStream) -> io::Result<Request> {
+fn read_request(stream: &mut impl Read) -> io::Result<Request> {
     let mut lines = BufReader::new(stream.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
     lines.read_line(&mut line)?;
@@ -247,26 +361,54 @@ fn read_request(stream: &TcpStream) -> io::Result<Request> {
     }
 }
 
-fn answer(stream: TcpStream, library: &Library) -> io::Result<()> {
+/// Encrypts the connection, then answers one request.
+fn connect(
+    stream: TcpStream,
+    tls: Arc<ServerConfig>,
+    library: &Library,
+    on_change: &OnChange,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let request = read_request(&stream)?;
+    let connection = ServerConnection::new(tls).map_err(io::Error::other)?;
+    let mut stream = StreamOwned::new(connection, stream);
+    answer(&mut stream, library, on_change)?;
+    // Tells the phone that this is the real end, not a dropped connection.
+    stream.conn.send_close_notify();
+    stream.flush()
+}
+
+fn answer(
+    stream: &mut (impl Read + Write),
+    library: &Library,
+    on_change: &OnChange,
+) -> io::Result<()> {
+    let request = read_request(stream)?;
     // Reads the code each time, so a new one takes effect at once.
     let expected = library.db.setting(CODE_SETTING).ok().flatten();
     if !expected.is_some_and(|expected| same_code(&expected, &request.code)) {
         std::thread::sleep(WRONG_CODE_DELAY);
-        return reply(&stream, "401 Unauthorized", "text/plain", b"Wrong code");
-    }
-    if request.method != "GET" {
-        return reply(&stream, "405 Method Not Allowed", "text/plain", b"");
+        return reply(stream, "401 Unauthorized", "text/plain", b"Wrong code");
     }
     let parts: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+    if request.method == "POST" {
+        if let ["v1", "tracks", id, change @ ("like" | "unlike")] = parts[..] {
+            if library.db.set_liked(id, change == "like").is_err() {
+                return not_found(stream);
+            }
+            on_change();
+            return reply(stream, "200 OK", "text/plain", b"");
+        }
+    }
+    if request.method != "GET" {
+        return reply(stream, "405 Method Not Allowed", "text/plain", b"");
+    }
     match parts[..] {
         ["v1", "library"] => match library_json(library) {
-            Ok(json) => reply(&stream, "200 OK", "application/json", &json),
+            Ok(json) => reply(stream, "200 OK", "application/json", &json),
             // The phone must not think the library is empty, or it would remove its songs.
             Err(error) => reply(
-                &stream,
+                stream,
                 "503 Service Unavailable",
                 "text/plain",
                 error.to_string().as_bytes(),
@@ -275,34 +417,34 @@ fn answer(stream: TcpStream, library: &Library) -> io::Result<()> {
         // `track_file` only accepts IDs that are in the library, so a request can't reach any
         // other file.
         ["v1", "tracks", id, "audio"] => match library.track_file(id) {
-            Ok((_, path)) => send_file(&stream, &path, "audio/mpeg"),
-            Err(_) => not_found(&stream),
+            Ok((_, path)) => send_file(stream, &path, "audio/mpeg"),
+            Err(_) => not_found(stream),
         },
         ["v1", "tracks", id, "cover"] => match library.db.track(id) {
-            Ok(track) => send_file(&stream, &library.art_path(&track.id), "image/jpeg"),
-            Err(_) => not_found(&stream),
+            Ok(track) => send_file(stream, &library.art_path(&track.id), "image/jpeg"),
+            Err(_) => not_found(stream),
         },
-        _ => not_found(&stream),
+        _ => not_found(stream),
     }
 }
 
-fn not_found(stream: &TcpStream) -> io::Result<()> {
+fn not_found(stream: &mut impl Write) -> io::Result<()> {
     reply(stream, "404 Not Found", "text/plain", b"Not found")
 }
 
-fn reply(mut stream: &TcpStream, status: &str, kind: &str, body: &[u8]) -> io::Result<()> {
+fn reply(stream: &mut impl Write, status: &str, kind: &str, body: &[u8]) -> io::Result<()> {
     stream.write_all(head(status, kind, body.len() as u64).as_bytes())?;
     stream.write_all(body)
 }
 
-fn send_file(mut stream: &TcpStream, path: &std::path::Path, kind: &str) -> io::Result<()> {
+fn send_file(stream: &mut impl Write, path: &std::path::Path, kind: &str) -> io::Result<()> {
     // The open file stays the same even if the song is edited while it's being sent.
     let Ok(file) = std::fs::File::open(path) else {
         return not_found(stream);
     };
     let size = file.metadata()?.len();
     stream.write_all(head("200 OK", kind, size).as_bytes())?;
-    io::copy(&mut file.take(size), &mut stream)?;
+    io::copy(&mut file.take(size), stream)?;
     Ok(())
 }
 
@@ -381,11 +523,15 @@ mod tests {
     use crate::download::tools::tests::fake_tools;
     use crate::files::LibraryFolder;
     use hush_core::jobs::NewTrack;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 
     struct Setup {
         dir: tempfile::TempDir,
         sharing: Sharing,
         code: String,
+        changes: Arc<AtomicUsize>,
     }
 
     /// Sharing is on, with one song, "t1".
@@ -412,10 +558,21 @@ mod tests {
         let library = Arc::new(Library::new(db, folder, fake_tools(&data), &data));
         std::fs::create_dir_all(&library.art_dir).unwrap();
         std::fs::write(library.art_path("t1"), "the cover").unwrap();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let count = changes.clone();
+        let on_change = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        };
         // Port 0 lets Windows choose a free port, so tests can run at the same time.
-        let sharing = Sharing::on_port(library, 0);
-        let code = sharing.set_on(true).unwrap().code;
-        Setup { dir, sharing, code }
+        let sharing = Sharing::new(library, 0, on_change);
+        sharing.set_on(true).unwrap();
+        let code = code(&sharing.library.db).unwrap();
+        Setup {
+            dir,
+            sharing,
+            code,
+            changes,
+        }
     }
 
     fn port(sharing: &Sharing) -> u16 {
@@ -423,9 +580,76 @@ mod tests {
         running.as_ref().unwrap().address.port()
     }
 
+    /// Accepts only the certificate with this fingerprint, like the phone does.
+    #[derive(Debug)]
+    struct Pinned(String);
+
+    impl ServerCertVerifier for Pinned {
+        fn verify_server_cert(
+            &self,
+            certificate: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            let found = ring::digest::digest(&ring::digest::SHA256, certificate);
+            if to_hex(found.as_ref()) == self.0 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("another PC".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!("only TLS 1.3 is allowed")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            certificate: &CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            let supported = crypto();
+            rustls::crypto::verify_tls13_signature(
+                message,
+                certificate,
+                signature,
+                &supported.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            crypto()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn client(sharing: &Sharing, fingerprint: String) -> StreamOwned<ClientConnection, TcpStream> {
+        let provider = Arc::new(crypto());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned(fingerprint)))
+            .with_no_client_auth();
+        let name = ServerName::try_from("hush").unwrap();
+        let connection = ClientConnection::new(Arc::new(config), name).unwrap();
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port(sharing))).unwrap();
+        StreamOwned::new(connection, stream)
+    }
+
     /// Returns the status code and body.
     fn request(sharing: &Sharing, code: &str, line: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port(sharing))).unwrap();
+        let fingerprint = Identity::load(&sharing.library.db).unwrap().fingerprint();
+        let mut stream = client(sharing, fingerprint);
         write!(stream, "{line} HTTP/1.1\r\nX-Hush-Code: {code}\r\n\r\n").unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
@@ -473,6 +697,22 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_phone_can_change_likes() {
+        let s = setup();
+        let liked = || s.sharing.library.db.track("t1").unwrap().liked;
+        let post = |code: &str, path: &str| request(&s.sharing, code, &format!("POST {path}")).0;
+        assert_eq!(post("WRONG", "/v1/tracks/t1/like"), 401);
+        assert!(!liked());
+        assert_eq!(post(&s.code, "/v1/tracks/t1/like"), 200);
+        assert!(liked());
+        assert_eq!(post(&s.code, "/v1/tracks/t1/unlike"), 200);
+        assert!(!liked());
+        assert_eq!(post(&s.code, "/v1/tracks/nope/like"), 404);
+        assert_eq!(post(&s.code, "/v1/library"), 405);
+        assert_eq!(s.changes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn an_unavailable_folder_does_not_look_like_an_empty_library() {
         let s = setup();
         std::fs::rename(s.dir.path().join("Library"), s.dir.path().join("Offline")).unwrap();
@@ -483,17 +723,55 @@ mod tests {
     #[test]
     fn a_new_code_replaces_the_old_one() {
         let s = setup();
-        let new = s.sharing.new_code().unwrap().code;
+        let before = s.sharing.status().unwrap().qr;
+        let after = s.sharing.new_code().unwrap().qr;
+        assert!(after.is_some() && before != after);
         assert_eq!(request(&s.sharing, &s.code, "GET /v1/library").0, 401);
-        let typed = new.replace('-', " ").to_lowercase();
-        assert_eq!(request(&s.sharing, &typed, "GET /v1/library").0, 200);
+        let new = code(&s.sharing.library.db).unwrap();
+        assert_eq!(request(&s.sharing, &new, "GET /v1/library").0, 200);
+    }
+
+    #[test]
+    fn unencrypted_requests_are_refused() {
+        let s = setup();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port(&s.sharing))).unwrap();
+        let code = &s.code;
+        write!(
+            stream,
+            "GET /v1/library HTTP/1.1\r\nX-Hush-Code: {code}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        assert!(!String::from_utf8_lossy(&reply).contains("HTTP"));
+    }
+
+    #[test]
+    fn a_phone_can_tell_another_pc_apart() {
+        let (s, other) = (setup(), setup());
+        let expected = Identity::load(&other.sharing.library.db).unwrap();
+        let mut stream = client(&s.sharing, expected.fingerprint());
+        assert!(stream.write_all(b"GET / HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn the_certificate_stays_the_same() {
+        let s = setup();
+        let fingerprint = || Identity::load(&s.sharing.library.db).unwrap().fingerprint();
+        let text = s.sharing.pairing_text("192.168.1.2:48710").unwrap();
+        assert_eq!(fingerprint().len(), 64);
+        assert_eq!(
+            text,
+            format!("hush:1:192.168.1.2:48710:{}:{}", s.code, fingerprint())
+        );
     }
 
     #[test]
     fn turning_it_off_closes_the_port() {
         let s = setup();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port(&s.sharing)));
-        assert!(!s.sharing.set_on(false).unwrap().on);
+        let off = s.sharing.set_on(false).unwrap();
+        assert!(!off.on && off.qr.is_none());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
             assert!(std::time::Instant::now() < deadline, "still open");

@@ -19,6 +19,11 @@ lofty = "=0.25.5"
 rodio = { version = "=0.23.0", default-features = false, features = ["playback", "symphonia-mp3"] }
 souvlaki = "=0.9.3"
 thiserror = "=2.0.21"
+# Encryption and pairing for the phone app.
+qrcode = { version = "=0.14.1", default-features = false }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
+ring = "=0.17.14"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]

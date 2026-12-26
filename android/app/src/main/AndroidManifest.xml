@@ -4,16 +4,21 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- The PC shares songs over plain HTTP on the home network, so cleartext is allowed. -->
     <application
         android:name=".HushApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="Hush"
         android:theme="@style/Theme.Hush"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
+
+        <!-- Gets the QR scanner ready before it's needed. -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="barcode_ui" />
 
         <activity
             android:name=".MainActivity"
@@ -34,5 +39,9 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+        <service
+            android:name=".SyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

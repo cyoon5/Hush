@@ -1,15 +1,12 @@
 package app.hush.phone
 
 import android.content.ComponentName
-import android.graphics.BitmapFactory
 import android.os.Bundle
-import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,7 +16,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,41 +23,30 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -70,10 +55,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import java.io.File
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import java.util.concurrent.ExecutionException
 
 private val Colors = darkColorScheme(
@@ -102,16 +86,17 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     val pc by app.pc.collectAsStateWithLifecycle()
                     var pairing by rememberSaveable { mutableStateOf(false) }
-                    Box(Modifier.systemBarsPadding().imePadding()) {
-                        if (pc == null || pairing) {
-                            BackHandler(enabled = pc != null) { pairing = false }
-                            PairScreen(pc) {
-                                app.setPc(it)
-                                pairing = false
-                            }
-                        } else {
-                            LibraryScreen(app, onPair = { pairing = true })
+                    val library by app.library.collectAsStateWithLifecycle()
+                    // Songs that are already here can be played without a PC.
+                    val required = pc == null && library.tracks.isEmpty()
+                    if (required || pairing) {
+                        BackHandler(enabled = !required) { pairing = false }
+                        PairScreen {
+                            app.setPc(it)
+                            pairing = false
                         }
+                    } else {
+                        LibraryScreen(app, onPair = { pairing = true })
                     }
                 }
             }
@@ -120,24 +105,34 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PairScreen(current: Pc?, onPair: (Pc) -> Unit) {
-    var address by rememberSaveable { mutableStateOf(current?.address.orEmpty()) }
-    var code by rememberSaveable { mutableStateOf(current?.code.orEmpty()) }
-    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+private fun PairScreen(onPair: (Pc) -> Unit) {
+    val context = LocalContext.current
+    var problem by rememberSaveable { mutableStateOf<String?>(null) }
+    fun scan() {
+        problem = null
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(context, options).startScan()
+            .addOnSuccessListener { found ->
+                val pc = found.rawValue?.let(Pc::fromQr)
+                if (pc != null) onPair(pc) else problem = "That isn't a Hush code."
+            }
+            .addOnFailureListener {
+                problem = "The scanner isn't ready. Connect to the internet and try again in a minute."
+            }
+    }
+    Column(
+        Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
         Text("Connect to your PC", fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Text(
-            "On your PC, open Hush, go to Settings and turn on Phone. Then type what it shows here.",
+            "On your PC, open Hush, go to Settings and turn on Phone. Then scan the code it shows. " +
+                "Both devices need to be on the same network.",
             Modifier.padding(vertical = 12.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        val field = Modifier.fillMaxWidth().padding(vertical = 6.dp)
-        OutlinedTextField(address, { address = it }, field, label = { Text("Address") }, singleLine = true)
-        OutlinedTextField(code, { code = it }, field, label = { Text("Code") }, singleLine = true)
-        Button(
-            onClick = { onPair(Pc(address.trim(), code.trim())) },
-            Modifier.fillMaxWidth().padding(top = 12.dp),
-            enabled = address.isNotBlank() && code.isNotBlank(),
-        ) { Text("Connect") }
+        Button(::scan, Modifier.fillMaxWidth().padding(top = 12.dp)) { Text("Scan code") }
+        problem?.let { Text(it, Modifier.padding(top = 16.dp)) }
     }
 }
 
@@ -152,6 +147,11 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.Library) }
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     val playlist = library.playlists.find { it.id == playlistId }
+    var playerOpen by rememberSaveable { mutableStateOf(false) }
+    var source by rememberSaveable { mutableStateOf("Now playing") }
+    val focus = LocalFocusManager.current
+    val liked = library.tracks.any { it.id == playing?.id && it.liked }
+    val onLike = { playing?.let { app.setLiked(it.id, !liked) } ?: Unit }
 
     // Checks for new songs whenever the app is opened.
     LifecycleStartEffect(Unit) {
@@ -160,7 +160,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
     }
     BackHandler(enabled = playlist != null) { playlistId = null }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Tab.entries.forEach {
                 TextButton(onClick = { tab = it; playlistId = null }) {
@@ -173,19 +173,24 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
             }
             Spacer(Modifier.weight(1f))
             TextButton(onClick = onPair) { Text("PC") }
-            TextButton(onClick = { app.sync() }, enabled = sync !is SyncState.Running) { Text("Sync") }
+            TextButton(onClick = { app.sync(askAgain = true) }, enabled = sync !is SyncState.Running) { Text("Sync") }
         }
         SyncStatus(sync, app)
         Box(Modifier.weight(1f)) {
-            fun play(tracks: List<Track>, index: Int) {
-                player ?: return
-                player.setMediaItems(tracks.map { MediaItem.Builder().setMediaId(it.id).build() }, index, 0)
-                player.prepare()
-                player.play()
+            // This must be a lambda. Compose treats references to a local function as unchanged, so
+            // the list would keep using the player from before it connected.
+            val play: (String, List<Track>, Int) -> Unit = { from, tracks, index ->
+                player?.run {
+                    focus.clearFocus()
+                    source = from
+                    setMediaItems(tracks.map { MediaItem.Builder().setMediaId(it.id).build() }, index, 0)
+                    prepare()
+                    play()
+                }
             }
             when {
                 playlist != null ->
-                    TrackList(playlist.name, library.tracksIn(playlist), app.files, playing?.id, ::play)
+                    TrackList(playlist.name, library.tracksIn(playlist), app.files, playing?.id, play)
                 tab == Tab.Playlists -> LazyColumn(Modifier.fillMaxSize()) {
                     items(library.playlists, key = { it.id }) {
                         Row(
@@ -198,11 +203,25 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                     }
                 }
                 tab == Tab.Liked ->
-                    TrackList("Liked", library.tracks.filter { it.liked }, app.files, playing?.id, ::play)
-                else -> TrackList("Library", library.tracks, app.files, playing?.id, ::play)
+                    TrackList("Liked", library.tracks.filter { it.liked }, app.files, playing?.id, play)
+                else -> TrackList("Library", library.tracks, app.files, playing?.id, play)
             }
         }
-        if (player != null && playing != null) PlayerBar(player, playing, app.files)
+        if (player != null && playing != null) {
+            MiniPlayer(player, playing, app.files, liked, onLike, onOpen = { playerOpen = true })
+        }
+    }
+    if (player != null && playing != null) {
+        PlayerScreen(
+            open = playerOpen,
+            player,
+            playing,
+            source,
+            app.files,
+            liked,
+            onLike,
+            onClose = { playerOpen = false },
+        )
     }
 }
 
@@ -223,11 +242,11 @@ private fun SyncStatus(sync: SyncState, app: HushApp) {
     }
     if (sync is SyncState.NeedsConfirmation) {
         AlertDialog(
-            onDismissRequest = app::dismissSync,
-            title = { Text("Remove ${sync.removals} songs?") },
+            onDismissRequest = { app.keepSongs(sync.songs) },
+            title = { Text("Remove ${sync.songs.size} songs?") },
             text = { Text("Your PC no longer has these songs. Removing them deletes them from this phone.") },
-            confirmButton = { TextButton({ app.sync(allowManyRemovals = true) }) { Text("Remove") } },
-            dismissButton = { TextButton(app::dismissSync) { Text("Keep") } },
+            confirmButton = { TextButton({ app.sync(removeGone = true) }) { Text("Remove") } },
+            dismissButton = { TextButton({ app.keepSongs(sync.songs) }) { Text("Keep") } },
         )
     }
 }
@@ -238,8 +257,11 @@ private fun TrackList(
     tracks: List<Track>,
     files: LibraryFiles,
     playingId: String?,
-    onPlay: (List<Track>, Int) -> Unit,
+    /** Gets the list's name, its songs and the chosen song's place. */
+    onPlay: (String, List<Track>, Int) -> Unit,
 ) {
+    var query by rememberSaveable(title) { mutableStateOf("") }
+    val shown = remember(tracks, query) { tracks.search(query) }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
@@ -248,20 +270,24 @@ private fun TrackList(
                     if (tracks.size == 1) "1 song" else "${tracks.size} songs",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (tracks.isNotEmpty()) SearchBox(query) { query = it }
+                if (shown.isEmpty() && tracks.isNotEmpty()) {
+                    Text("No songs match your search.", Modifier.padding(top = 16.dp))
+                }
             }
         }
         // A playlist can hold the same song twice, so its place is what identifies a row.
-        itemsIndexed(tracks) { index, track ->
+        itemsIndexed(shown) { index, track ->
             Row(
                 Modifier
                     .fillMaxWidth()
                     .background(if (track.id == playingId) Color(0xFF161616) else Color.Black)
-                    .clickable { onPlay(tracks, index) }
+                    .clickable { onPlay(title, shown, index) }
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Cover(files.cover(track.id))
-                Names(track, Modifier.weight(1f).padding(horizontal = 14.dp))
+                Cover(files.cover(track.id), Modifier.size(48.dp))
+                Names(track.title, track.artist, Modifier.weight(1f).padding(horizontal = 14.dp))
                 Text(time(track.durationMs), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             }
         }
@@ -269,91 +295,20 @@ private fun TrackList(
 }
 
 @Composable
-private fun Names(track: Track, modifier: Modifier) {
-    Column(modifier) {
-        Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(
-            track.artist,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 13.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun PlayerBar(player: Player, playing: NowPlaying, files: LibraryFiles) {
-    HorizontalDivider()
-    var position by remember { mutableLongStateOf(0L) }
-    var dragging by remember { mutableStateOf(false) }
-    var dragged by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(playing) {
-        while (true) {
-            position = player.currentPosition
-            delay(500)
-        }
-    }
-    val length = player.duration.coerceAtLeast(1L)
-    Column(Modifier.background(Color(0xFF0A0A0A)).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Cover(files.cover(playing.id))
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                Text(playing.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    playing.artist,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            PlayerButton(R.drawable.ic_previous, "Previous") { player.seekToPrevious() }
-            PlayerButton(
-                if (playing.isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
-                if (playing.isPlaying) "Pause" else "Play",
-            ) { if (playing.isPlaying) player.pause() else player.play() }
-            PlayerButton(R.drawable.ic_next, "Next") { player.seekToNext() }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(time(if (dragging) (dragged * length).toLong() else position), fontSize = 12.sp)
-            Slider(
-                value = if (dragging) dragged else (position.toFloat() / length).coerceIn(0f, 1f),
-                onValueChange = { dragging = true; dragged = it },
-                onValueChangeFinished = {
-                    position = (dragged * length).toLong()
-                    player.seekTo(position)
-                    dragging = false
-                },
-                modifier = Modifier.weight(1f).height(32.dp).padding(horizontal = 10.dp),
-            )
-            Text(time(length), fontSize = 12.sp)
-        }
-    }
-}
-
-@Composable
-private fun PlayerButton(icon: Int, label: String, onClick: () -> Unit) {
-    IconButton(onClick) { Icon(painterResource(icon), label, Modifier.size(24.dp)) }
-}
-
-private val covers = LruCache<String, ImageBitmap>(200)
-
-@Composable
-private fun Cover(file: File) {
-    val image by produceState(covers[file.path], file.path) {
-        if (value == null) {
-            value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(file.path)?.asImageBitmap() }
-                ?.also { covers.put(file.path, it) }
-        }
-    }
-    val shape = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xFF1F1F1F))
-    image?.let { Image(it, null, shape, contentScale = ContentScale.Crop) } ?: Box(shape)
-}
-
-private fun time(ms: Long): String {
-    val seconds = ms.coerceAtLeast(0) / 1000
-    return "%d:%02d".format(seconds / 60, seconds % 60)
+private fun SearchBox(query: String, onChange: (String) -> Unit) {
+    val focus = LocalFocusManager.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        placeholder = { Text("Search title or artist") },
+        trailingIcon = {
+            if (query.isNotEmpty()) PlayerButton(R.drawable.ic_close, "Clear search") { onChange("") }
+        },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+    )
 }
 
 /** Connects to the playback service while the screen is open. */
@@ -376,8 +331,6 @@ private fun rememberPlayer(): Player? {
     return player
 }
 
-private data class NowPlaying(val id: String, val title: String, val artist: String, val isPlaying: Boolean)
-
 @Composable
 private fun rememberNowPlaying(player: Player?): NowPlaying? {
     var now by remember { mutableStateOf<NowPlaying?>(null) }
@@ -389,6 +342,8 @@ private fun rememberNowPlaying(player: Player?): NowPlaying? {
                     player.mediaMetadata.title?.toString().orEmpty(),
                     player.mediaMetadata.artist?.toString().orEmpty(),
                     player.isPlaying,
+                    player.shuffleModeEnabled,
+                    player.repeatMode,
                 )
             }
         }

@@ -13,6 +13,9 @@ data class Track(
     val artist: String,
     val durationMs: Long,
     val liked: Boolean,
+    /** How loud the song and its loudest moment are. Missing until the PC has measured them. */
+    val loudness: Double? = null,
+    val peak: Double? = null,
 )
 
 data class Playlist(val id: String, val name: String, val trackIds: List<String>)
@@ -36,6 +39,9 @@ data class Library(
                 .put("artist", it.artist)
                 .put("durationMs", it.durationMs)
                 .put("liked", it.liked)
+                // Leaves out missing values.
+                .putOpt("loudness", it.loudness)
+                .putOpt("peak", it.peak)
         }))
         .put("playlists", JSONArray(playlists.map {
             JSONObject()
@@ -62,6 +68,8 @@ data class Library(
                         artist = it.getString("artist"),
                         durationMs = it.getLong("durationMs"),
                         liked = it.getBoolean("liked"),
+                        loudness = it.number("loudness"),
+                        peak = it.number("peak"),
                     )
                 },
                 playlists = json.getJSONArray("playlists").objects().map {
@@ -76,6 +84,8 @@ data class Library(
         }
 
         private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
+
+        private fun JSONObject.number(name: String) = if (isNull(name)) null else getDouble(name)
 
         /** IDs become filenames, so they must not be able to point to another folder. */
         private fun safeId(id: String): String {
@@ -113,16 +123,18 @@ class LibraryFiles(private val root: File) {
     /** Replaces the old list in one step, so closing the app can't leave half a list. */
     fun save(library: Library) {
         val new = File(root, "library.json.new")
-        new.outputStream().use {
-            it.write(library.toJson().toByteArray())
-            it.fd.sync()
+        saving {
+            new.outputStream().use {
+                it.write(library.toJson().toByteArray())
+                it.fd.sync()
+            }
+            replace(new, list)
         }
-        replace(new, list)
     }
 
-    /** Deletes songs that are no longer in the library, and unfinished downloads. */
-    fun removeAllExcept(library: Library) {
-        val keep = library.tracks.flatMap { listOf(audio(it.id).name, cover(it.id).name) }.toSet()
+    /** Deletes every other song, and unfinished downloads. */
+    fun removeAllExcept(tracks: List<Track>) {
+        val keep = tracks.flatMap { listOf(audio(it.id).name, cover(it.id).name) }.toSet()
         songs.listFiles()?.filter { it.name !in keep }?.forEach { it.delete() }
     }
 }

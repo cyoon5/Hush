@@ -25,6 +25,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("androidx.media3:media3-exoplayer:1.11.2")
     implementation("androidx.media3:media3-session:1.11.2")
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     testImplementation("junit:junit:4.13.2")
     // Android's own JSON code only runs on a phone. This is the same code for tests.
     testImplementation("org.json:json:20261213")
@@ -32,5 +33,5 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     // Lets a test sync with a running copy of Hush. See SyncTest.
-    listOf("HUSH_TEST_ADDRESS", "HUSH_TEST_CODE").forEach { inputs.property(it, System.getenv(it) ?: "") }
+    inputs.property("HUSH_TEST_QR", System.getenv("HUSH_TEST_QR") ?: "")
 }

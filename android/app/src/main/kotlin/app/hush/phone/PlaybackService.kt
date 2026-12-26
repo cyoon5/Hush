@@ -1,35 +1,52 @@
 package app.hush.phone
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 /**
  * Plays music, including while the screen is off or another app is open. Android's lock screen,
  * notification and headphone buttons all control this.
  */
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
+    private val scope = MainScope()
+    /** Whether songs are being removed from the queue, which must not shuffle it again. */
+    private var trimming = false
+    private val settings by lazy { getSharedPreferences("playback", MODE_PRIVATE) }
 
-    @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
         val music = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
-        val player = ExoPlayer.Builder(this)
+        val player = ExoPlayer.Builder(this, BalancedRenderers(this))
             // Pauses for calls and other apps.
             .setAudioAttributes(music, true)
             // Pauses when headphones are unplugged.
@@ -37,6 +54,9 @@ class PlaybackService : MediaSessionService() {
             // Keeps the processor awake while music plays with the screen off.
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
+        restoreModes(player)
+        player.addListener(QueueRules(player))
+        scope.launch { (application as HushApp).library.collect { removeDeleted(player, it) } }
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -47,6 +67,79 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(openApp)
             .setCallback(FindSongs())
             .build()
+    }
+
+    private fun restoreModes(player: Player) {
+        player.shuffleModeEnabled = settings.getBoolean("shuffle", false)
+        player.repeatMode = settings.getInt("repeat", Player.REPEAT_MODE_OFF)
+    }
+
+    /** Takes songs that were deleted by a sync out of the queue. The current one can finish. */
+    private fun removeDeleted(player: Player, library: Library) {
+        val ids = library.tracks.map { it.id }.toSet()
+        trimming = true
+        for (i in player.mediaItemCount - 1 downTo 0) {
+            if (i != player.currentMediaItemIndex && player.getMediaItemAt(i).mediaId !in ids) {
+                player.removeMediaItem(i)
+            }
+        }
+        trimming = false
+    }
+
+    /** Makes shuffle and repeat work like desktop Hush, and remembers them. */
+    private inner class QueueRules(private val player: ExoPlayer) : Player.Listener {
+        private var lastSong: String? = null
+        private var failures = 0
+
+        /** Skips a song that can't be played, such as a damaged one, instead of stopping the music. */
+        override fun onPlayerError(error: PlaybackException) {
+            Log.w("HushPlayback", "couldn't play ${player.currentMediaItem?.mediaId}: ${error.errorCodeName}")
+            // Stops if no song in the queue works.
+            if (++failures >= player.mediaItemCount || !player.hasNextMediaItem()) return
+            player.seekToNextMediaItem()
+            player.prepare()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) failures = 0
+        }
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED && !trimming) startShuffleHere()
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            settings.edit().putBoolean("shuffle", shuffleModeEnabled).apply()
+            startShuffleHere()
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            settings.edit().putInt("repeat", repeatMode).apply()
+        }
+
+        /** Changes "repeat one" to "repeat all" when you choose another song. */
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val song = mediaItem?.mediaId ?: return
+            val another = lastSong != null && lastSong != song
+            lastSong = song
+            if (another && player.repeatMode == Player.REPEAT_MODE_ONE) {
+                player.repeatMode = Player.REPEAT_MODE_ALL
+            }
+        }
+
+        /**
+         * Puts the current song first in the shuffled order. Otherwise it could land near the end,
+         * and playback would stop before the rest of the songs had played.
+         */
+        private fun startShuffleHere() {
+            val current = player.currentMediaItemIndex
+            val count = player.mediaItemCount
+            if (!player.shuffleModeEnabled || current !in 0 until count) return
+            // Changing the order calls this again, so stop once it's right.
+            if (player.currentTimeline.getFirstWindowIndex(true) == current) return
+            val order = shuffledFrom(current, count)
+            player.setShuffleOrder(DefaultShuffleOrder(order, Random.nextLong()))
+        }
     }
 
     /** The screens only send song IDs. This finds their files and details. */
@@ -74,6 +167,8 @@ class PlaybackService : MediaSessionService() {
         return MediaItem.Builder()
             .setMediaId(track.id)
             .setUri(Uri.fromFile(files.audio(track.id)))
+            // Read by VolumeBalancer.
+            .setTag(Level.of(track))
             .setMediaMetadata(details)
             .build()
     }
@@ -81,6 +176,7 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onDestroy() {
+        scope.cancel()
         session?.run {
             player.release()
             release()
@@ -88,4 +184,20 @@ class PlaybackService : MediaSessionService() {
         session = null
         super.onDestroy()
     }
+}
+
+/** Every position once, in a random order that starts with [first]. */
+fun shuffledFrom(first: Int, count: Int): IntArray =
+    intArrayOf(first) + (0 until count).filter { it != first }.shuffled()
+
+/** Plays audio as usual, but through [VolumeBalancer]. */
+@OptIn(UnstableApi::class)
+private class BalancedRenderers(context: Context) : DefaultRenderersFactory(context) {
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioOutputPlaybackParams: Boolean,
+    ): AudioSink = DefaultAudioSink.Builder(context)
+        .setAudioProcessors(arrayOf(VolumeBalancer()))
+        .build()
 }

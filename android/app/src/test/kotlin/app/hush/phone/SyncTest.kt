@@ -1,6 +1,7 @@
 package app.hush.phone
 
-import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,8 +11,39 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.security.KeyStore
+import java.security.MessageDigest
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+
+/** A certificate made for one test run. */
+private object TestCertificate {
+    private val store: KeyStore = run {
+        val file = File.createTempFile("hush", ".p12").apply { delete() }
+        val keytool = File(System.getProperty("java.home"), "bin/keytool").path
+        val made = ProcessBuilder(
+            keytool, "-genkeypair", "-alias", "hush", "-keyalg", "EC", "-dname", "CN=test",
+            "-storetype", "PKCS12", "-storepass", "for-tests", "-keystore", file.path,
+        ).redirectErrorStream(true).start()
+        val output = made.inputStream.bufferedReader().readText()
+        check(made.waitFor() == 0) { output }
+        try {
+            KeyStore.getInstance(file, "for-tests".toCharArray())
+        } finally {
+            file.delete()
+        }
+    }
+    val fingerprint = MessageDigest.getInstance("SHA-256").digest(store.getCertificate("hush").encoded)
+        .joinToString("") { "%02x".format(it) }
+    val server: SSLContext = SSLContext.getInstance("TLS").apply {
+        val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        keys.init(store, "for-tests".toCharArray())
+        init(keys.keyManagers, null, null)
+    }
+}
 
 /** Syncs with a small pretend PC. */
 class SyncTest {
@@ -21,8 +53,11 @@ class SyncTest {
     private val requests = mutableListOf<String>()
     private var library = Library()
     private var missing = emptySet<String>()
-    private var cutOff = false
-    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+    private var cutOff = emptySet<String>()
+    private var audio = "audio"
+    private val likes = PendingLikes(null) {}
+    private val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+        httpsConfigurator = HttpsConfigurator(TestCertificate.server)
         createContext("/") { exchange ->
             val path = exchange.requestURI.path
             synchronized(requests) { requests += path }
@@ -31,11 +66,17 @@ class SyncTest {
                 exchange.requestHeaders.getFirst("X-Hush-Code") != "CODE" -> null to 401
                 path == "/v1/library" -> library.toJson() to 200
                 id in missing -> null to 404
-                else -> "$id ${path.substringAfterLast('/')}" to 200
+                exchange.requestMethod == "POST" -> {
+                    val liked = path.endsWith("/like")
+                    library = library.copy(tracks = library.tracks.map { if (it.id == id) it.copy(liked = liked) else it })
+                    "" to 200
+                }
+                path.endsWith("cover") -> "$id cover" to 200
+                else -> "$id $audio" to 200
             }
             val bytes = body.first.orEmpty().toByteArray()
             // Promises more than it sends, like a connection that drops.
-            val extra = if (cutOff && path.endsWith("audio")) 10 else 0
+            val extra = if (id in cutOff && path.endsWith("audio")) 10 else 0
             exchange.sendResponseHeaders(body.second, if (bytes.isEmpty()) -1L else bytes.size + extra.toLong())
             if (bytes.isNotEmpty()) exchange.responseBody.write(bytes)
             try {
@@ -53,8 +94,13 @@ class SyncTest {
 
     private fun track(id: String, title: String = id) = Track(id, title, "Artist", 1000, liked = false)
 
-    private fun sync(code: String = "CODE", allow: Boolean = false) =
-        Sync(Pc("127.0.0.1:${server.address.port}", code), files).run(files.load(), allow)
+    private fun pc(code: String = "CODE", fingerprint: String = TestCertificate.fingerprint) =
+        Pc("127.0.0.1:${server.address.port}", code, fingerprint)
+
+    private fun sync(pc: Pc = pc(), removals: Removals = Removals(), onLibrary: (Library) -> Unit = {}) =
+        Sync(pc, files, likes).run(files.load(), removals, onLibrary = onLibrary)
+
+    private fun ids() = files.load().tracks.map { it.id }
 
     @Test
     fun `only new songs are downloaded`() {
@@ -73,14 +119,66 @@ class SyncTest {
     }
 
     @Test
-    fun `an interrupted download is not added and is tried again`() {
-        library = Library(listOf(track("a")))
-        cutOff = true
+    fun `an interrupted download is tried again, and doesn't stop the others`() {
+        library = Library(listOf(track("a"), track("b"), track("c")))
+        cutOff = setOf("b")
+        assertEquals(SyncResult(added = 2, failed = 1), sync())
+        assertEquals(listOf("a", "c"), ids())
+        cutOff = emptySet()
+        assertEquals(SyncResult(added = 1), sync())
+        assertEquals("b audio", files.audio("b").readText())
+    }
+
+    @Test
+    fun `a sync stops if the PC keeps failing, but keeps what it got`() {
+        library = Library((1..9).map { track("t$it") })
+        cutOff = (4..9).map { "t$it" }.toSet()
         assertThrows(IOException::class.java) { sync() }
-        assertTrue(files.load().tracks.isEmpty())
-        cutOff = false
-        assertEquals(1, sync().added)
+        assertEquals(listOf("t1", "t2", "t3"), ids())
+        assertFalse(requests.any { "t7" in it })
+    }
+
+    @Test
+    fun `deleted songs are removed even if the downloads then fail`() {
+        library = Library(listOf(track("a"), track("b")))
+        sync()
+        library = Library(listOf(track("b")) + (1..4).map { track("t$it") })
+        cutOff = (1..4).map { "t$it" }.toSet()
+        assertThrows(IOException::class.java) { sync() }
+        assertFalse(files.audio("a").exists())
+        assertEquals(listOf("b"), ids())
+    }
+
+    @Test
+    fun `replaced audio is downloaded again, but edited titles are not`() {
+        val before = track("a").copy(loudness = -9.0, peak = -1.0)
+        library = Library(listOf(before))
+        sync()
+        audio = "new audio"
+        library = Library(listOf(before.copy(title = "New title")))
+        assertEquals(SyncResult(), sync())
         assertEquals("a audio", files.audio("a").readText())
+
+        // If the download fails, the next sync still notices.
+        library = Library(listOf(before.copy(loudness = -12.5)))
+        cutOff = setOf("a")
+        assertEquals(SyncResult(failed = 1), sync())
+        assertEquals(-9.0, files.load().tracks.single().loudness)
+        assertEquals("a audio", files.audio("a").readText())
+        cutOff = emptySet()
+        assertEquals(SyncResult(updated = 1), sync())
+        assertEquals("a new audio", files.audio("a").readText())
+        assertEquals(-12.5, files.load().tracks.single().loudness)
+        assertEquals(SyncResult(), sync())
+    }
+
+    @Test
+    fun `a large sync doesn't save after every song`() {
+        library = Library((1..60).map { track("t$it") })
+        var saves = 0
+        assertEquals(60, sync { saves++ }.added)
+        assertEquals(60, ids().size)
+        assertTrue("$saves", saves < 20)
     }
 
     @Test
@@ -92,37 +190,115 @@ class SyncTest {
     }
 
     @Test
-    fun `losing most songs needs confirmation`() {
+    fun `losing most songs asks first, and keeping them still allows new songs`() {
         library = Library((1..10).map { track("t$it") })
         sync()
-        library = Library()
-        assertEquals(10, assertThrows(ManyRemovals::class.java) { sync() }.count)
-        assertEquals(10, files.load().tracks.size)
-        assertEquals(10, sync(allow = true).removed)
-        assertTrue(files.load().tracks.isEmpty())
+        val old = ids().toSet()
+        library = Library(listOf(track("new")))
+        assertEquals(SyncResult(added = 1, toConfirm = old), sync())
+        assertEquals(old + "new", ids().toSet())
+
+        // After choosing Keep, it doesn't ask again unless Sync is tapped.
+        library = Library(listOf(track("new"), track("newer")))
+        assertEquals(SyncResult(added = 1), sync(removals = Removals(keep = old)))
+        assertEquals(old, sync(removals = Removals(keep = old, askAgain = true)).toConfirm)
+        assertEquals(12, ids().size)
+
+        assertEquals(SyncResult(removed = 10), sync(removals = Removals(keep = old, allowAll = true)))
+        assertEquals(listOf("new", "newer"), ids())
+        assertFalse(files.audio("t1").exists())
+    }
+
+    @Test
+    fun `nothing is sent to a different PC`() {
+        library = Library(listOf(track("a")))
+        val error = assertThrows(SyncException::class.java) { sync(pc(fingerprint = "0".repeat(64))) }
+        assertTrue(error.message!!, "Another device" in error.message!!)
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun `only Hush codes are accepted`() {
+        val print = "0123456789abcdef".repeat(4)
+        assertEquals(
+            Pc("192.168.1.20:48710", "AAAA-BBBB-CCCC", print),
+            Pc.fromQr("hush:1:192.168.1.20:48710:AAAA-BBBB-CCCC:$print"),
+        )
+        for (other in listOf("", "https://example.com", "hush:2:192.168.1.20:48710:AAAA-BBBB-CCCC:$print",
+            "hush:1:example.com:48710:AAAA-BBBB-CCCC:$print", "hush:1:192.168.1.20:48710:AAAA-BBBB-CCCC:abc")) {
+            assertEquals(other, null, Pc.fromQr(other))
+        }
+    }
+
+    @Test
+    fun `likes from the phone reach the PC before its list is copied`() {
+        library = Library(listOf(track("a"), track("b").copy(liked = true)))
+        sync()
+        likes.set("a", true)
+        likes.set("b", false)
+        sync()
+        assertEquals(listOf(true, false), library.tracks.map { it.liked })
+        assertEquals(listOf(true, false), files.load().tracks.map { it.liked })
+        assertTrue(likes.all().isEmpty())
+    }
+
+    @Test
+    fun `likes wait until the PC can be reached, and are dropped for deleted songs`() {
+        library = Library(listOf(track("a")))
+        sync()
+        likes.set("a", true)
+        assertThrows(IOException::class.java) { sync(pc(code = "WRONG")) }
+        assertEquals(mapOf("a" to true), likes.all())
+        assertTrue(likes.applyTo(files.load()).tracks.single().liked)
+        missing = setOf("gone")
+        likes.set("gone", true)
+        sync()
+        assertTrue(likes.all().isEmpty() && library.tracks.single().liked)
+    }
+
+    @Test
+    fun `likes survive a restart, and a newer tap is not forgotten`() {
+        var saved: String? = null
+        val before = PendingLikes(null) { saved = it }
+        before.set("a", true)
+        val after = PendingLikes(saved) { saved = it }
+        assertEquals(mapOf("a" to true), after.all())
+        after.set("a", false)
+        after.sent("a", true)
+        assertEquals(mapOf("a" to false), after.all())
+        after.sent("a", false)
+        assertTrue(PendingLikes(saved) {}.all().isEmpty())
+        assertTrue(PendingLikes("damaged") {}.all().isEmpty())
     }
 
     @Test
     fun `a wrong code or an unsafe ID changes nothing`() {
         library = Library(listOf(track("a")))
-        assertThrows(SyncException::class.java) { sync(code = "WRONG") }
+        assertThrows(SyncException::class.java) { sync(pc(code = "WRONG")) }
         library = Library(listOf(track("../../evil")))
         assertThrows(SyncException::class.java) { sync() }
         assertTrue(files.load().tracks.isEmpty())
     }
 
-    /** Runs only if HUSH_TEST_ADDRESS and HUSH_TEST_CODE point to a running copy of Hush. */
+    /** Runs only if HUSH_TEST_QR holds the text of a running Hush's QR code. */
     @Test
     fun `syncs with Hush on the PC`() {
-        val address = System.getenv("HUSH_TEST_ADDRESS").orEmpty()
-        assumeTrue(address.isNotEmpty())
-        val pc = Pc(address, System.getenv("HUSH_TEST_CODE").orEmpty())
-        val result = Sync(pc, files).run(Library())
+        val text = System.getenv("HUSH_TEST_QR").orEmpty()
+        assumeTrue(text.isNotEmpty())
+        val pc = Pc.fromQr(text)!!
+        val result = Sync(pc, files, likes).run(Library())
         val synced = files.load()
         println("synced ${synced.tracks.size} songs and ${synced.playlists.map { it.name }}")
         assertEquals(result.added, synced.tracks.size)
         assertTrue(synced.tracks.isNotEmpty())
         assertTrue(synced.tracks.all { files.audio(it.id).length() > 100_000 })
-        assertEquals(SyncResult(0, 0, 0), Sync(pc, files).run(synced))
+        assertEquals(SyncResult(), Sync(pc, files, likes).run(synced))
+        // Changes a like and puts it back.
+        val song = synced.tracks.first()
+        for (liked in listOf(!song.liked, song.liked)) {
+            likes.set(song.id, liked)
+            Sync(pc, files, likes).run(files.load())
+            assertEquals(liked, files.load().tracks.first { it.id == song.id }.liked)
+        }
     }
 }

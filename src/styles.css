@@ -679,11 +679,13 @@ progress {
   color: var(--muted);
 }
 
-.phone-detail {
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.04em;
-  user-select: text;
+.qr {
+  width: 220px;
+  height: 220px;
+  border-radius: 8px;
+  /* Always dark on light, because many scanners can't read inverted codes. */
+  background: #fff;
+  fill: #000;
 }
 
 /* Player */

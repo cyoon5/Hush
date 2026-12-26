@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import { api, type PhoneSharing } from "../lib/api";
 import { run } from "../lib/store";
 
-/** Turns sharing with the phone app on or off, and shows what to type on the phone. */
+/** The blank edge that scanners need around a QR code, in squares. */
+const QR_EDGE = 4;
+
+/** Turns sharing with the phone app on or off, and shows the QR code that connects a phone. */
 export function PhoneSettings() {
   const [phone, setPhone] = useState<PhoneSharing | null>(null);
   const [busy, setBusy] = useState(false);
@@ -17,25 +20,32 @@ export function PhoneSettings() {
     void update(api.getPhoneSharing);
   }, []);
 
+  const qr = phone?.qr;
   return (
     <section>
       <h2>Phone</h2>
       <p className="hint">
-        Lets the Hush phone app copy your songs, playlists and likes while Hush is open and both
-        devices are on the same network. Only use this on a network you trust.
+        Lets the Hush phone app copy your songs and playlists, and keeps your likes in sync, while
+        Hush is open and both devices are on the same network. The connection is encrypted.
       </p>
-      {phone?.on && (
-        <dl className="shortcuts">
-          <div>
-            <dt>Address</dt>
-            <dd className="phone-detail">{phone.address ?? "Not connected to a network"}</dd>
-          </div>
-          <div>
-            <dt>Code</dt>
-            <dd className="phone-detail">{phone.code}</dd>
-          </div>
-        </dl>
+      {qr && (
+        <>
+          <svg
+            className="qr"
+            role="img"
+            aria-label="QR code for the Hush phone app"
+            viewBox={`${-QR_EDGE} ${-QR_EDGE} ${qr.size + 2 * QR_EDGE} ${qr.size + 2 * QR_EDGE}`}
+            shapeRendering="crispEdges"
+          >
+            <path d={qr.path} />
+          </svg>
+          <p className="hint">
+            Scan this in the phone app. Don&rsquo;t share it, because it lets a phone connect to
+            Hush.
+          </p>
+        </>
       )}
+      {phone?.on && !qr && <p className="hint">Connect this PC to your network to add a phone.</p>}
       <div className="page-actions">
         <button
           type="button"
@@ -48,7 +58,7 @@ export function PhoneSettings() {
           <button
             type="button"
             disabled={busy}
-            title="Phones using the old code will be disconnected"
+            title="Phones that are already connected will need to scan the new code"
             onClick={() => void update(api.newPhoneCode)}
           >
             New code

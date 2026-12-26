@@ -116,6 +116,18 @@ fn main() {
     }
 }
 
+/// Lets a test copy share its library while the installed Hush is also sharing.
+fn sharing_port() -> u16 {
+    #[cfg(debug_assertions)]
+    if let Some(port) = std::env::var("HUSH_TEST_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+    {
+        return port;
+    }
+    sync::PORT
+}
+
 /// Measures the loudness of any new songs without holding anything else up.
 fn measure_in_background(library: &Arc<Library>) {
     let library = library.clone();
@@ -142,7 +154,12 @@ fn set_up(app: &App) -> Result<()> {
 
     let controls = start_player(app, library.clone(), &data_dir)?;
 
-    let sharing = sync::Sharing::new(library.clone());
+    let sharing = sync::Sharing::new(library.clone(), sharing_port(), {
+        let events = handle.clone();
+        move || {
+            let _ = events.emit(commands::LIBRARY_CHANGED, ());
+        }
+    });
     // Everything else still works without it.
     if let Err(error) = sharing.resume() {
         log!("phone sharing isn't available: {error}");

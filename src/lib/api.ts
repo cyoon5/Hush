@@ -67,7 +67,8 @@ export interface PlayerState {
 export interface PhoneSharing {
   on: boolean;
   address: string | null;
-  code: string;
+  /** An SVG path with one unit per square. Only present while sharing is on. */
+  qr: { size: number; path: string } | null;
 }
 
 /** Typed wrappers for every Rust command. Components must not call `invoke` directly. */

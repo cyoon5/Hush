@@ -2,68 +2,166 @@ package app.hush.phone
 
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 
-/** A problem to show as it is. */
+/** A problem to show as it is. It stops the sync. */
 open class SyncException(message: String) : IOException(message)
 
-/** The PC no longer has many of the phone's songs, so the user should confirm first. */
-class ManyRemovals(val count: Int) : SyncException("Your PC no longer has $count of these songs.")
+class StorageProblem : SyncException("Your phone couldn't save a song. Check that it has free space.")
 
-/** The PC to sync with, as shown in Hush's settings on the PC. */
-data class Pc(val address: String, val code: String)
+data class SyncResult(
+    val added: Int = 0,
+    /** Songs whose audio was replaced on the PC. */
+    val updated: Int = 0,
+    val removed: Int = 0,
+    val failed: Int = 0,
+    /** Songs that are gone from the PC, but stay on the phone until the user decides. */
+    val toConfirm: Set<String> = emptySet(),
+)
 
-data class SyncResult(val added: Int, val removed: Int, val failed: Int)
+/** What to do with songs that are no longer on the PC. */
+data class Removals(
+    /** Songs the user already chose to keep. */
+    val keep: Set<String> = emptySet(),
+    /** Asks about the songs in [keep] again. */
+    val askAgain: Boolean = false,
+    /** The user agreed to remove everything that's gone. */
+    val allowAll: Boolean = false,
+)
 
 /** Copies whatever is new from the PC. Slow, so it must not run on the main thread. */
-class Sync(private val pc: Pc, private val files: LibraryFiles) {
+class Sync(private val pc: Pc, private val files: LibraryFiles, private val likes: PendingLikes) {
+    private val certificate = PinnedCertificate(pc.fingerprint)
+    private val sockets = certificate.socketFactory()
 
     /**
      * [onProgress] gets how many songs have been checked and how many there are. [onLibrary] gets
-     * the library each time it grows, so new songs can be played before the rest arrive.
+     * the library as it grows, so new songs can be played before the rest arrive. [onLongSync] runs
+     * once if there's a lot to download.
      */
     fun run(
         current: Library,
-        allowManyRemovals: Boolean = false,
+        removals: Removals = Removals(),
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onLongSync: () -> Unit = {},
         onLibrary: (Library) -> Unit = {},
     ): SyncResult {
-        val latest = Library.fromJson(open("/v1/library") { it.readBytes().decodeToString() })
+        // Sent first, so that the PC's list already includes them.
+        sendLikes()
+        val latest = Library.fromJson(open("/v1/library") { it.inputStream.use { body -> body.readBytes() } }.decodeToString())
+
         val latestIds = latest.tracks.map { it.id }.toSet()
-        val removed = current.tracks.count { it.id !in latestIds }
+        val gone = current.tracks.filter { it.id !in latestIds }
+        val (kept, newlyGone) = gone.partition { it.id in removals.keep }
         // A few deleted songs are normal. Losing most of them may be a mistake on the PC.
-        if (!allowManyRemovals && removed > 5 && removed * 2 > current.tracks.size) {
-            throw ManyRemovals(removed)
+        val many = newlyGone.size > 5 && newlyGone.size * 2 > current.tracks.size
+        val ask = !removals.allowAll && (many || (removals.askAgain && kept.isNotEmpty()))
+        val staying = when {
+            removals.allowAll -> emptyList()
+            ask -> gone
+            else -> kept
         }
 
-        fun publish(): Library {
-            val ready = latest.copy(tracks = latest.tracks.filter { files.audio(it.id).isFile })
-            files.save(ready)
-            onLibrary(ready)
-            return ready
+        val before = current.tracks.associateBy { it.id }
+        val outdated = latest.tracks
+            .filter { new -> before[new.id]?.let { audioChanged(it, new) } == true }
+            .map { it.id }
+            .toMutableSet()
+
+        // Runs before anything is saved, because a full phone can't save until this frees space.
+        files.removeAllExcept(latest.tracks + staying)
+
+        fun publish() {
+            val ready = latest.tracks.filter { files.audio(it.id).isFile }.map { track ->
+                val old = before[track.id]
+                // Keeps the old loudness with the old audio. This also means that the next sync
+                // will still notice the change if this one is interrupted.
+                if (track.id in outdated && old != null) {
+                    track.copy(loudness = old.loudness, peak = old.peak)
+                } else {
+                    track
+                }
+            }
+            val library = latest.copy(tracks = ready + staying)
+            files.save(library)
+            // The app adds likes that are still waiting to be sent.
+            onLibrary(library)
         }
         // Titles, playlists and likes update first, because they're already here.
         publish()
 
+        fun needsAudio(track: Track) = track.id in outdated || !files.audio(track.id).isFile
+        if (latest.tracks.count(::needsAudio) >= LONG_SYNC) onLongSync()
+
         var added = 0
+        var updated = 0
         var failed = 0
-        latest.tracks.forEachIndexed { index, track ->
-            onProgress(index, latest.tracks.size)
-            val audio = files.audio(track.id)
-            val cover = files.cover(track.id)
-            if (!cover.isFile) download("/v1/tracks/${track.id}/cover", cover)
-            if (!audio.isFile) {
-                if (download("/v1/tracks/${track.id}/audio", audio)) {
-                    added++
-                    publish()
-                } else {
+        var failedInARow = 0
+        var unpublished = 0
+        var published = System.nanoTime()
+        try {
+            latest.tracks.forEachIndexed { index, track ->
+                onProgress(index, latest.tracks.size)
+                try {
+                    val replacing = track.id in outdated
+                    val cover = files.cover(track.id)
+                    if (replacing || !cover.isFile) download("/v1/tracks/${track.id}/cover", cover)
+                    if (needsAudio(track)) {
+                        if (download("/v1/tracks/${track.id}/audio", files.audio(track.id))) {
+                            outdated.remove(track.id)
+                            if (replacing) updated++ else added++
+                            unpublished++
+                        } else {
+                            failed++
+                        }
+                    }
+                    failedInARow = 0
+                } catch (e: SyncException) {
+                    throw e
+                } catch (e: IOException) {
+                    // One bad song shouldn't stop the rest, but several mean the PC is gone.
                     failed++
+                    if (++failedInARow == 3) throw e
+                }
+                // Saving after every song would make a large first sync slow.
+                val waited = System.nanoTime() - published
+                if (unpublished >= 25 || (unpublished > 0 && waited > 2_000_000_000)) {
+                    publish()
+                    unpublished = 0
+                    published = System.nanoTime()
                 }
             }
+        } finally {
+            if (unpublished > 0) publish()
         }
-        files.removeAllExcept(publish())
-        return SyncResult(added, removed, failed)
+        return SyncResult(
+            added,
+            updated,
+            removed = gone.size - staying.size,
+            failed,
+            toConfirm = if (ask) staying.map { it.id }.toSet() else emptySet(),
+        )
+    }
+
+    /**
+     * The PC measures how loud a song is from its sound alone, so this changes if the MP3 is
+     * replaced but not if its title is edited.
+     */
+    private fun audioChanged(old: Track, new: Track): Boolean =
+        old.loudness != null && new.loudness != null &&
+            (old.loudness != new.loudness || old.peak != new.peak)
+
+    /** Tells the PC about songs liked or unliked on the phone. */
+    fun sendLikes() {
+        for ((id, liked) in likes.all()) {
+            try {
+                open("/v1/tracks/$id/${if (liked) "like" else "unlike"}", method = "POST") {}
+            } catch (_: NotOnPc) {
+                // The song was deleted, so there's nothing left to like.
+            }
+            likes.sent(id, liked)
+        }
     }
 
     /**
@@ -75,15 +173,24 @@ class Sync(private val pc: Pc, private val files: LibraryFiles) {
         try {
             open(path) { connection ->
                 val copied = connection.inputStream.use { input ->
-                    partial.outputStream().use { output ->
-                        val bytes = input.copyTo(output)
-                        output.fd.sync()
-                        bytes
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    // Tells problems with the phone's storage apart from problems with the network.
+                    val output = saving { partial.outputStream() }
+                    output.use {
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            saving { output.write(buffer, 0, count) }
+                            total += count
+                        }
+                        saving { output.fd.sync() }
                     }
+                    total
                 }
                 if (copied != connection.contentLengthLong) throw IOException("The download stopped early.")
             }
-            replace(partial, destination)
+            saving { replace(partial, destination) }
             return true
         } catch (_: NotOnPc) {
             return false
@@ -94,29 +201,47 @@ class Sync(private val pc: Pc, private val files: LibraryFiles) {
 
     private class NotOnPc : IOException()
 
-    private fun <T> open(path: String, read: (HttpURLConnection) -> T): T {
-        val url = try {
-            URL("http://${pc.address.trim()}$path")
-        } catch (_: IOException) {
-            throw SyncException("That address doesn't look right.")
-        }
-        val connection = url.openConnection() as HttpURLConnection
+    private fun <T> open(path: String, method: String = "GET", read: (HttpsURLConnection) -> T): T {
+        val connection = URL("https://${pc.address}$path").openConnection() as HttpsURLConnection
+        connection.sslSocketFactory = sockets
+        // The fingerprint already proves which PC this is, wherever it is on the network.
+        connection.setHostnameVerifier { _, _ -> true }
         connection.connectTimeout = 4_000
         connection.readTimeout = 15_000
         connection.instanceFollowRedirects = false
-        connection.setRequestProperty("X-Hush-Code", pc.code.trim())
+        connection.setRequestProperty("X-Hush-Code", pc.code)
         try {
+            if (method == "POST") {
+                connection.doOutput = true
+                connection.setFixedLengthStreamingMode(0)
+                connection.outputStream.close()
+            }
             return when (connection.responseCode) {
                 200 -> read(connection)
-                401 -> throw SyncException("That code is wrong. Check Settings in Hush on your PC.")
+                401 -> throw SyncException("Your PC has a new code. Tap PC to scan it.")
                 404 -> throw NotOnPc()
                 503 -> throw SyncException("Hush on your PC can't find its music folder.")
                 else -> throw SyncException("Your PC sent an unexpected reply.")
             }
+        } catch (e: IOException) {
+            if (certificate.refused) {
+                throw SyncException("Another device answered instead of your PC. If you reinstalled Hush, tap PC to scan again.")
+            }
+            throw e
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun HttpURLConnection.readBytes() = inputStream.use { it.readBytes() }
+    private companion object {
+        /** How many new songs are enough to keep syncing after the app is closed. */
+        const val LONG_SYNC = 5
+    }
+}
+
+/** Runs something that writes to the phone's storage. */
+fun <T> saving(action: () -> T): T = try {
+    action()
+} catch (_: IOException) {
+    throw StorageProblem()
 }
