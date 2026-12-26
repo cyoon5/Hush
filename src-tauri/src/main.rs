@@ -21,6 +21,7 @@ use download::tools::Tools;
 use download::{Downloads, Event};
 use error::{Error, Result};
 use files::LibraryFolder;
+use hush_core::library::Track;
 use hush_core::Db;
 use library::Library;
 use log::log;
@@ -203,6 +204,16 @@ fn create_window(app: &App) -> Result<WebviewWindow> {
         .map_err(|error| Error::msg(format!("Hush couldn't open its window. {error}")))
 }
 
+/// The name Windows shows when you point at Hush's taskbar button. The title comes first because
+/// Windows cuts off long names. Hush's own title bar doesn't use this.
+fn window_title(track: Option<&Track>) -> String {
+    match track {
+        Some(track) if track.artist.is_empty() => track.title.clone(),
+        Some(track) => format!("{} - {}", track.title, track.artist),
+        None => "Hush".to_string(),
+    }
+}
+
 type SharedControls = Arc<std::sync::Mutex<Option<WindowsControls>>>;
 
 /// Starts the player. Windows media controls are added once the window exists.
@@ -235,10 +246,16 @@ fn start_player(app: &App, library: Arc<Library>, data_dir: &Path) -> Result<Sha
                 playing,
                 position,
             } => {
-                // The taskbar buttons belong to the window, which is on the main thread.
+                // The taskbar belongs to the window, which is on the main thread.
                 let has_song = track.is_some();
-                let _ =
-                    app_handle.run_on_main_thread(move || taskbar::set_state(playing, has_song));
+                let title = window_title(track.as_ref());
+                let app = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    taskbar::set_state(playing, has_song);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.set_title(&title);
+                    }
+                });
                 if let Ok(mut controls) = notify_controls.lock() {
                     if let Some(controls) = controls.as_mut() {
                         let cover = track.as_ref().map(|t| notify_library.art_path(&t.id));
