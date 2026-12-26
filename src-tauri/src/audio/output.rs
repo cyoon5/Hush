@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rodio::source::LimitSettings;
 use rodio::{CpalErrorKind, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,9 +20,61 @@ pub enum OutputError {
     File(String),
 }
 
+/// The loudness every song is played at, in LUFS. Spotify and YouTube use the same level.
+const TARGET_LOUDNESS: f64 = -14.0;
+/// Limits how much quiet songs are raised, so noise in very quiet recordings stays quiet.
+const MAX_BOOST_DB: f64 = 12.0;
+/// Peaks are kept below this, because sound above 0 dB distorts.
+const MAX_PEAK_DB: f64 = -1.0;
+/// Anything quieter than this is silence, so there's nothing to balance.
+const SILENT_BELOW: f64 = -60.0;
+
+/// How much to change a song's volume so that all songs sound about as loud as each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Level {
+    gain_db: f64,
+    /// Whether the change could make the song's loudest moments distort.
+    limit: bool,
+}
+
+impl Level {
+    /// Songs that haven't been measured yet play unchanged.
+    pub fn new(loudness: Option<f64>, peak: Option<f64>) -> Self {
+        match (loudness, peak) {
+            (Some(loudness), Some(peak)) if loudness > SILENT_BELOW => {
+                let gain_db = (TARGET_LOUDNESS - loudness).min(MAX_BOOST_DB);
+                Self {
+                    gain_db,
+                    limit: gain_db > 0.0 && peak + gain_db > MAX_PEAK_DB,
+                }
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn apply(self, source: impl Source + Send + 'static) -> Box<dyn Source + Send> {
+        let source = source.amplify_decibel(self.gain_db as f32);
+        if self.limit {
+            // Reacts at once. Even a short delay would let sudden sounds, like drums, distort.
+            let settings = LimitSettings::default()
+                .with_threshold(MAX_PEAK_DB as f32)
+                .with_attack(Duration::ZERO);
+            Box::new(source.limit(settings))
+        } else {
+            Box::new(source)
+        }
+    }
+}
+
 /// Separate from the engine so the engine can be tested without playing sound.
 pub trait Output {
-    fn load(&mut self, path: &Path, position: Duration, play: bool) -> Result<(), OutputError>;
+    fn load(
+        &mut self,
+        path: &Path,
+        level: Level,
+        position: Duration,
+        play: bool,
+    ) -> Result<(), OutputError>;
     /// Stops the song and closes its file.
     fn unload(&mut self);
     fn set_playing(&mut self, playing: bool);
@@ -42,6 +95,7 @@ pub struct DeviceOutput {
     device_lost: Arc<AtomicBool>,
     /// The loaded song, kept while paused so it can be opened again.
     path: Option<PathBuf>,
+    level: Level,
     /// Where the current player started in the song, or where the song is paused.
     start: Duration,
     volume: f32,
@@ -93,11 +147,18 @@ fn open_at(path: &Path, position: Duration) -> Result<impl Source + Send + 'stat
 }
 
 impl Output for DeviceOutput {
-    fn load(&mut self, path: &Path, position: Duration, play: bool) -> Result<(), OutputError> {
+    fn load(
+        &mut self,
+        path: &Path,
+        level: Level,
+        position: Duration,
+        play: bool,
+    ) -> Result<(), OutputError> {
         // Checks the file now, even when paused, so a bad file is reported straight away.
         let source = open_at(path, position)?;
         self.close();
         self.path = Some(path.to_path_buf());
+        self.level = level;
         self.start = position;
         if !play {
             return Ok(());
@@ -106,7 +167,7 @@ impl Output for DeviceOutput {
         let player = Player::connect_new(self.open_device()?.mixer());
         // Set before adding the song so it can't start too loud.
         player.set_volume(loudness(volume));
-        player.append(source);
+        player.append(level.apply(source));
         self.player = Some(player);
         Ok(())
     }
@@ -123,7 +184,7 @@ impl Output for DeviceOutput {
             self.close();
         } else if self.player.is_none() {
             if let Some(path) = self.path.clone() {
-                if self.load(&path, self.start, true).is_err() {
+                if self.load(&path, self.level, self.start, true).is_err() {
                     // The engine loads the song again and reports what went wrong.
                     self.device_lost.store(true, Ordering::SeqCst);
                 }
@@ -208,7 +269,9 @@ mod tests {
         process::output(&mut ffmpeg, &CancelToken::default()).unwrap();
 
         let mut output = DeviceOutput::default();
-        output.load(&mp3, Duration::from_secs(12), false).unwrap();
+        output
+            .load(&mp3, Level::default(), Duration::from_secs(12), false)
+            .unwrap();
         assert!(
             output.device.is_none(),
             "a paused song doesn't open the device"
@@ -227,6 +290,49 @@ mod tests {
         output.unload();
         assert!(output.device.is_none());
         assert_eq!(output.position(), Duration::ZERO);
+    }
+
+    #[test]
+    fn quiet_and_loud_songs_play_equally_loud() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = fake_tools(&dir.path().join("data"));
+        // Average level in dB and highest sample, after balancing.
+        let play = |filter: &str| {
+            let mp3 = dir.path().join("song.mp3");
+            let mut ffmpeg = std::process::Command::new(tools.path("ffmpeg"));
+            ffmpeg.args(["-v", "error", "-y", "-f", "lavfi", "-i", filter]);
+            ffmpeg.args(["-b:a", "192k"]).arg(&mp3);
+            process::output(&mut ffmpeg, &CancelToken::default()).unwrap();
+            let (loudness, peak) =
+                crate::download::media::measure_loudness(&tools, &mp3, &CancelToken::default())
+                    .unwrap();
+            let level = Level::new(Some(loudness), Some(peak));
+            let samples: Vec<f32> = level
+                .apply(open_at(&mp3, Duration::ZERO).unwrap())
+                .collect();
+            let mean = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+            let highest = samples.iter().fold(0.0f32, |high, s| high.max(s.abs()));
+            (10.0 * mean.log10(), highest, loudness, level)
+        };
+        // The test tone peaks at 1/8 of full volume.
+        let (loud, _, loud_before, _) = play("sine=duration=5,volume=7");
+        let (quiet, _, quiet_before, _) = play("sine=duration=5,volume=0.7");
+        assert!(loud_before - quiet_before > 18.0);
+        assert!((loud - quiet).abs() < 0.5, "{loud} dB and {quiet} dB");
+
+        // Quiet music with short loud moments must be raised without distorting.
+        let (_, highest, _, level) =
+            play("sine=duration=8,volume='if(lt(mod(t,2),0.05),6,0.4)':eval=frame");
+        assert!(level.limit, "{level:?}");
+        assert!((0.5..=1.0).contains(&highest), "{highest}");
+    }
+
+    #[test]
+    fn unmeasured_and_silent_songs_are_unchanged() {
+        assert_eq!(Level::new(None, None), Level::default());
+        assert_eq!(Level::new(Some(-70.0), Some(-120.0)), Level::default());
+        assert_eq!(Level::new(Some(-8.0), Some(0.5)).gain_db, -6.0);
+        assert_eq!(Level::new(Some(-40.0), Some(-20.0)).gain_db, MAX_BOOST_DB);
     }
 
     #[test]

@@ -21,10 +21,17 @@ pub struct Track {
     pub added_at: i64,
     #[serde(skip)]
     pub revision: i64,
+    /// Average loudness in LUFS, once measured.
+    #[serde(skip)]
+    pub loudness: Option<f64>,
+    /// Highest true peak in dBFS, once measured.
+    #[serde(skip)]
+    pub peak: Option<f64>,
 }
 
 pub(crate) const TRACK_COLUMNS: &str =
-    "id, youtube_id, title, artist, duration_ms, filename, size, liked, added_at, revision";
+    "id, youtube_id, title, artist, duration_ms, filename, size, liked, added_at, revision,
+     loudness, peak";
 
 pub(crate) fn track_from_row(row: &Row) -> rusqlite::Result<Track> {
     Ok(Track {
@@ -38,6 +45,8 @@ pub(crate) fn track_from_row(row: &Row) -> rusqlite::Result<Track> {
         liked: row.get(7)?,
         added_at: row.get(8)?,
         revision: row.get(9)?,
+        loudness: row.get(10)?,
+        peak: row.get(11)?,
     })
 }
 
@@ -50,6 +59,18 @@ impl Db {
     /// Songs whose MP3 tags don't match the database yet.
     pub fn tracks_with_dirty_tags(&self) -> Result<Vec<Track>> {
         self.select_tracks("WHERE tags_dirty = 1")
+    }
+
+    /// Songs whose loudness hasn't been measured yet.
+    pub fn tracks_without_loudness(&self) -> Result<Vec<Track>> {
+        self.select_tracks("WHERE loudness IS NULL ORDER BY added_at DESC, rowid DESC")
+    }
+
+    pub fn set_loudness(&self, id: &str, loudness: f64, peak: f64) -> Result<()> {
+        expect_changed(self.conn().execute(
+            "UPDATE tracks SET loudness = ?2, peak = ?3 WHERE id = ?1",
+            params![id, loudness, peak],
+        )?)
     }
 
     fn select_tracks(&self, clause: &str) -> Result<Vec<Track>> {
@@ -120,9 +141,11 @@ impl Db {
     }
 
     /// Records that a missing MP3 was put back. Its tags may be different, so they are updated.
+    /// The new file's loudness is measured again too.
     pub fn file_restored(&self, id: &str, size: i64) -> Result<()> {
         expect_changed(self.conn().execute(
-            "UPDATE tracks SET size = ?2, tags_dirty = 1 WHERE id = ?1",
+            "UPDATE tracks SET size = ?2, tags_dirty = 1, loudness = NULL, peak = NULL
+             WHERE id = ?1",
             params![id, size],
         )?)
     }

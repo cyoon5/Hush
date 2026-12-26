@@ -29,6 +29,8 @@ pub struct Library {
     pub art_dir: PathBuf,
     /// Only one thread may change existing MP3s at a time.
     changing_files: Mutex<()>,
+    /// Only one thread measures loudness at a time.
+    measuring: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +55,7 @@ impl Library {
             tools,
             art_dir: data_dir.join("art"),
             changing_files: Mutex::new(()),
+            measuring: Mutex::new(()),
         }
     }
 
@@ -262,6 +265,42 @@ impl Library {
         })();
         let _ = files::remove_file_if_present(&copy);
         result
+    }
+
+    /// Measures songs that haven't been measured yet, so they can be played at a similar volume.
+    /// This takes about a second per song, so it needs its own thread.
+    pub fn measure_new_songs(&self) {
+        let _guard = self
+            .measuring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Songs that fail are skipped until next time.
+        let mut skipped = HashSet::new();
+        let mut measured = 0;
+        // Checks again after each song, because songs can be added or deleted in between.
+        while let Some(id) = self.next_unmeasured(&skipped) {
+            let result = self.track_file(&id).and_then(|(_, path)| {
+                let (loudness, peak) =
+                    media::measure_loudness(&self.tools, &path, &CancelToken::default())?;
+                Ok(self.db.set_loudness(&id, loudness, peak)?)
+            });
+            match result {
+                Ok(()) => measured += 1,
+                Err(error) => {
+                    crate::log::log!("didn't measure {id}: {error}");
+                    skipped.insert(id);
+                }
+            }
+        }
+        if measured > 0 {
+            crate::log::log!("measured the loudness of {measured} songs");
+        }
+    }
+
+    fn next_unmeasured(&self, skipped: &HashSet<String>) -> Option<String> {
+        let tracks = self.db.tracks_without_loudness().ok()?;
+        let mut ids = tracks.into_iter().map(|track| track.id);
+        ids.find(|id| !skipped.contains(id))
     }
 
     /// Adds MP3s in the library folder that aren't songs yet, such as songs whose library data
@@ -549,6 +588,30 @@ mod tests {
         // Changing only the artist keeps the number.
         s.library.edit("t1", "Taken", "Someone").unwrap();
         assert_eq!(s.library.db.track("t1").unwrap().filename, "Taken (2).mp3");
+    }
+
+    #[test]
+    fn songs_are_measured_once_and_again_after_being_replaced() {
+        let s = setup();
+        s.library.measure_new_songs();
+        let track = s.library.db.track("t1").unwrap();
+        // ffmpeg's test tone has a peak of 1/8, which is -18 dB.
+        assert!((track.peak.unwrap() + 18.0).abs() < 1.0, "{track:?}");
+        assert!(
+            (-24.0..-16.0).contains(&track.loudness.unwrap()),
+            "{track:?}"
+        );
+        assert!(s.library.db.tracks_without_loudness().unwrap().is_empty());
+
+        let elsewhere = s.dir.path().join("moved.mp3");
+        std::fs::rename(&s.mp3, &elsewhere).unwrap();
+        s.library.restore_file("t1", &elsewhere).unwrap();
+        assert_eq!(s.library.db.tracks_without_loudness().unwrap().len(), 1);
+
+        // Must finish even though this song can't be measured.
+        std::fs::remove_file(&s.mp3).unwrap();
+        s.library.measure_new_songs();
+        assert_eq!(s.library.db.tracks_without_loudness().unwrap().len(), 1);
     }
 
     #[test]

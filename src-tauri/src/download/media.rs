@@ -60,6 +60,36 @@ pub fn check_mp3(tools: &Tools, path: &Path, cancel: &CancelToken) -> Result<i64
     Ok((seconds * 1000.0).round() as i64)
 }
 
+/// Loudness given to silent files, which have no real value.
+const SILENCE: f64 = -120.0;
+
+/// Measures a song's average loudness in LUFS and its highest true peak in dBFS.
+pub fn measure_loudness(tools: &Tools, path: &Path, cancel: &CancelToken) -> Result<(f64, f64)> {
+    // ffmpeg reads the file through its input, because opening it by name would stop Hush from
+    // renaming it until ffmpeg finished.
+    let file = std::fs::File::open(path)?;
+    let mut command = Command::new(tools.path("ffmpeg"));
+    command
+        .args(["-hide_banner", "-nostats", "-threads", "1", "-i", "pipe:0"])
+        .args(["-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet"])
+        .args(["-f", "null", "-"]);
+    // The summary comes last, with lines such as "I: -9.3 LUFS" and "Peak: -0.4 dBFS".
+    let (mut loudness, mut peak) = (None, None);
+    let read = |line: &str, name: &str, unit: &str| -> Option<f64> {
+        let value = line.trim().strip_prefix(name)?.strip_suffix(unit)?;
+        let value: f64 = value.trim().parse().ok()?;
+        Some(value.max(SILENCE))
+    };
+    let ok = process::run_with_input(&mut command, file.into(), cancel, |line| {
+        loudness = read(line, "I:", "LUFS").or(loudness);
+        peak = read(line, "Peak:", "dBFS").or(peak);
+    })?;
+    match (ok, loudness, peak) {
+        (true, Some(loudness), Some(peak)) => Ok((loudness, peak)),
+        _ => Err(Error::msg("its loudness couldn't be measured")),
+    }
+}
+
 /// Makes two square JPEGs from a thumbnail: one for the MP3 and a small one for the app.
 pub fn make_artwork(
     tools: &Tools,

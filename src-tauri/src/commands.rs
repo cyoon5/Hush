@@ -87,6 +87,7 @@ pub fn find_track_file(app: AppHandle, library: Lib, track_id: String) -> Result
     let path = chosen.into_path().map_err(|e| Error::msg(e.to_string()))?;
     library.restore_file(&track_id, &path)?;
     library.save_pending_tags();
+    crate::measure_in_background(&library);
     app.emit(LIBRARY_CHANGED, ())?;
     Ok(true)
 }
@@ -114,6 +115,7 @@ pub fn choose_library_folder(app: AppHandle, library: Lib, downloads: Dl) -> Res
 pub fn import_library_files(app: AppHandle, library: Lib) -> Result<usize> {
     let added = library.import_new_files()?;
     if added > 0 {
+        crate::measure_in_background(&library);
         app.emit(LIBRARY_CHANGED, ())?;
     }
     Ok(added)

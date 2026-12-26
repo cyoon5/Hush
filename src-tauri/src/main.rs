@@ -111,6 +111,12 @@ fn main() {
     }
 }
 
+/// Measures the loudness of any new songs without holding anything else up.
+fn measure_in_background(library: &Arc<Library>) {
+    let library = library.clone();
+    std::thread::spawn(move || library.measure_new_songs());
+}
+
 fn set_up(app: &App) -> Result<()> {
     let handle = app.handle();
     let (data_dir, default_library) = folders(handle)?;
@@ -131,14 +137,19 @@ fn set_up(app: &App) -> Result<()> {
 
     let controls = start_player(app, library.clone(), &data_dir)?;
 
+    measure_in_background(&library);
     let events = handle.clone();
+    let measured_library = library.clone();
     let downloads = Downloads::start(library, move |event| {
         let _ = match event {
             Event::JobsChanged => events.emit("downloads-changed", ()),
             Event::Progress { id, percent } => {
                 events.emit("download-progress", Progress { id, percent })
             }
-            Event::LibraryChanged => events.emit(commands::LIBRARY_CHANGED, ()),
+            Event::LibraryChanged => {
+                measure_in_background(&measured_library);
+                events.emit(commands::LIBRARY_CHANGED, ())
+            }
         };
     })?;
     app.manage(downloads);

@@ -9,7 +9,7 @@ use hush_core::queue::{Queue, Repeat};
 use hush_core::Db;
 use serde::{Deserialize, Serialize};
 
-use super::output::{Output, OutputError};
+use super::output::{Level, Output, OutputError};
 use crate::error::{Error, Result};
 use crate::library::Library;
 
@@ -384,21 +384,23 @@ impl<O: Output, N: FnMut(Notice)> Engine<O, N> {
         position: Duration,
         play: bool,
     ) -> std::result::Result<(), OutputError> {
-        let path = self.song_path(track_id)?;
-        match self.output.load(&path, position, play) {
+        let (path, level) = self.song_file(track_id)?;
+        match self.output.load(&path, level, position, play) {
             // An edit may have renamed the file just before it was opened.
-            Err(OutputError::File(message)) => match self.song_path(track_id)? {
-                renamed if renamed != path => self.output.load(&renamed, position, play),
+            Err(OutputError::File(message)) => match self.song_file(track_id)? {
+                (renamed, level) if renamed != path => {
+                    self.output.load(&renamed, level, position, play)
+                }
                 _ => Err(OutputError::File(message)),
             },
             result => result,
         }
     }
 
-    fn song_path(&self, track_id: &str) -> std::result::Result<PathBuf, OutputError> {
+    fn song_file(&self, track_id: &str) -> std::result::Result<(PathBuf, Level), OutputError> {
         self.library
             .track_file(track_id)
-            .map(|(_, path)| path)
+            .map(|(track, path)| (path, Level::new(track.loudness, track.peak)))
             .map_err(|e| OutputError::File(e.to_string()))
     }
 
@@ -560,6 +562,7 @@ mod tests {
         fn load(
             &mut self,
             path: &Path,
+            _: Level,
             position: Duration,
             play: bool,
         ) -> std::result::Result<(), OutputError> {

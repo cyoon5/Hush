@@ -13,6 +13,7 @@ Hush is an offline desktop music player for Windows, built with Tauri, Rust and 
 - **Local library:** Automatically indexes MP3 files in the library folder, including their title, artist and cover art metadata.
 - **Playlists and likes:** Create and manage playlists, and reorder songs through drag and drop.
 - **Playback:** Supports shuffle, repeat, a persistent playback queue, keyboard shortcuts and Windows media keys.
+- **Balanced volume:** Measures each song's loudness and evens it out during playback, without changing the MP3s.
 - **Audio downloads:** Accepts links and saves their audio as MP3 files using [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ## How it was built

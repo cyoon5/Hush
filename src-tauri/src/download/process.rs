@@ -101,15 +101,21 @@ impl CancelToken {
 
 /// Runs a tool until it exits and passes each line of its output to `on_line`. Returns whether
 /// it succeeded, or `Error::Cancelled` if it was cancelled.
-pub fn run(
+pub fn run(command: &mut Command, cancel: &CancelToken, on_line: impl FnMut(&str)) -> Result<bool> {
+    run_with_input(command, Stdio::null(), cancel, on_line)
+}
+
+/// Like `run`, but the tool reads `input`.
+pub fn run_with_input(
     command: &mut Command,
+    input: Stdio,
     cancel: &CancelToken,
     mut on_line: impl FnMut(&str),
 ) -> Result<bool> {
     cancel.check()?;
     let job = Arc::new(JobObject::new()?);
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
