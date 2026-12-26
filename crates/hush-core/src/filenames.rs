@@ -4,31 +4,19 @@
 /// filenames to 255 bytes, and non-Latin letters use several bytes each.
 const MAX_STEM_BYTES: usize = 150;
 
-/// The permanent filename for a song: `Artist - Title [a1b2c3d4].mp3`.
-///
-/// The short ID keeps names unique even if they differ only by capitalization. It also
-/// means a name can never be a reserved Windows name such as `CON` or end in a dot or space.
-pub fn track_filename(artist: &str, title: &str, track_id: &str) -> String {
-    let artist = clean(artist);
+/// The filename for a song: `Title.mp3`. If `number` is above 1, it is added to tell songs with
+/// the same title apart, as in `Title (2).mp3`.
+pub fn track_filename(title: &str, number: usize) -> String {
     let title = clean(title);
-    let stem = match (artist.is_empty(), title.is_empty()) {
-        (false, false) => format!("{artist} - {title}"),
-        (true, false) => title,
-        (false, true) => artist,
-        (true, true) => "Untitled".to_string(),
-    };
-    let stem = truncate(&stem, MAX_STEM_BYTES);
-    let stem = if is_reserved(stem) {
-        format!("_{stem}")
+    let title = if title.is_empty() { "Untitled" } else { &title };
+    let stem = truncate(title, MAX_STEM_BYTES);
+    // Windows doesn't allow names such as `CON`, even with an extension.
+    let prefix = if is_reserved(stem) { "_" } else { "" };
+    if number > 1 {
+        format!("{prefix}{stem} ({number}).mp3")
     } else {
-        stem.to_string()
-    };
-    let short_id: String = track_id
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(8)
-        .collect();
-    format!("{stem} [{short_id}].mp3")
+        format!("{prefix}{stem}.mp3")
+    }
 }
 
 /// Windows also reserves these names when they are followed by a dot, as in `CON.song`.
@@ -79,44 +67,39 @@ fn truncate(text: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
 
-    const ID: &str = "a1b2c3d4-0000-4000-8000-000000000000";
-
     #[test]
-    fn keeps_unicode_and_adds_the_short_id() {
-        assert_eq!(
-            track_filename("아이유", "밤편지 (Café)", ID),
-            "아이유 - 밤편지 (Café) [a1b2c3d4].mp3"
-        );
+    fn uses_only_the_title() {
+        assert_eq!(track_filename("밤편지 (Café)", 1), "밤편지 (Café).mp3");
+        assert_eq!(track_filename("Song", 2), "Song (2).mp3");
     }
 
     #[test]
     fn removes_unsafe_characters() {
-        let name = track_filename("AC/DC", "..\\..\\a:b*c?\r\n\"<d>|\u{202E}3pm.", ID);
-        assert_eq!(name, "AC DC - a b c d 3pm [a1b2c3d4].mp3");
+        let name = track_filename("..\\..\\a:b*c?\r\n\"<d>|\u{202E}3pm.", 1);
+        assert_eq!(name, "a b c d 3pm.mp3");
+        assert_eq!(track_filename("AC/DC", 1), "AC DC.mp3");
     }
 
     #[test]
     fn handles_missing_names() {
-        assert_eq!(track_filename("", "Song", ID), "Song [a1b2c3d4].mp3");
-        assert_eq!(track_filename("???", "...", ID), "Untitled [a1b2c3d4].mp3");
+        assert_eq!(track_filename("...", 1), "Untitled.mp3");
+        assert_eq!(track_filename("???", 3), "Untitled (3).mp3");
     }
 
     #[test]
     fn avoids_reserved_windows_names() {
-        assert_eq!(
-            track_filename("", "con.song", ID),
-            "_con.song [a1b2c3d4].mp3"
-        );
-        assert_eq!(track_filename("", "LPT1", ID), "_LPT1 [a1b2c3d4].mp3");
-        assert_eq!(track_filename("", "Concert", ID), "Concert [a1b2c3d4].mp3");
+        assert_eq!(track_filename("con", 1), "_con.mp3");
+        assert_eq!(track_filename("con.song", 1), "_con.song.mp3");
+        assert_eq!(track_filename("LPT1", 2), "_LPT1 (2).mp3");
+        assert_eq!(track_filename("Concert", 1), "Concert.mp3");
         // Must not panic on multi-byte text.
-        assert_eq!(track_filename("", "밤밤", ID), "밤밤 [a1b2c3d4].mp3");
+        assert_eq!(track_filename("밤밤", 1), "밤밤.mp3");
     }
 
     #[test]
     fn limits_length_without_splitting_characters() {
-        let name = track_filename("밤".repeat(200).as_str(), "편지", ID);
-        assert!(name.len() <= MAX_STEM_BYTES + " [a1b2c3d4].mp3".len());
-        assert!(name.ends_with("밤 [a1b2c3d4].mp3"));
+        let name = track_filename("밤".repeat(200).as_str(), 1);
+        assert!(name.len() <= MAX_STEM_BYTES + ".mp3".len());
+        assert!(name.ends_with("밤.mp3"));
     }
 }

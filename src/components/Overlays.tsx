@@ -89,7 +89,7 @@ function EditTrack({ track }: { track: Track }) {
         Artist
         <input maxLength={300} value={artist} onChange={(e) => setArtist(e.target.value)} />
       </label>
-      <p className="hint">This also updates the MP3's details. Its filename stays the same.</p>
+      <p className="hint">This also updates the MP3's details. Its filename changes to match the title.</p>
     </Dialog>
   );
 }

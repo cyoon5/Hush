@@ -1,8 +1,10 @@
 //! Keeps the database, MP3 files and artwork in step with each other.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use hush_core::filenames::track_filename;
 use hush_core::jobs::NewTrack;
 use hush_core::library::Track;
 use hush_core::Db;
@@ -16,6 +18,9 @@ use crate::files::{self, LibraryFolder, LibraryStatus};
 
 /// How much a replacement file's length can differ from the original song's.
 const MAX_LENGTH_DIFFERENCE_MS: i64 = 2000;
+
+/// Set once songs from older versions of Hush have been renamed.
+const RENAMED_SETTING: &str = "files_named_after_titles";
 
 pub struct Library {
     pub db: Db,
@@ -101,31 +106,149 @@ impl Library {
         Ok(())
     }
 
-    /// Updates the tags of any MP3s that don't match the database. Files that are in use or
-    /// missing are left for next time.
-    pub fn save_pending_tags(&self) {
-        let _guard = self
-            .changing_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Updates the tags and filenames of edited songs. Files that can't be changed now, such as
+    /// missing ones, are left for next time. Returns true if any files were renamed.
+    pub fn save_pending_tags(&self) -> bool {
+        let _guard = self.lock_files();
         let tracks = match self.db.tracks_with_dirty_tags() {
             Ok(tracks) if !tracks.is_empty() => tracks,
-            Ok(_) => return,
-            Err(error) => return crate::log::log!("couldn't check for unsaved tags: {error}"),
+            Ok(_) => return false,
+            Err(error) => {
+                crate::log::log!("couldn't check for unsaved tags: {error}");
+                return false;
+            }
         };
         let Ok(folder) = self.folder.get() else {
-            return;
+            return false;
         };
+        let mut any_renamed = false;
         for track in tracks {
-            if let Err(error) = self.save_tags(&folder, &track) {
-                crate::log::log!("will save tags for {} later: {error}", track.id);
+            let saved = self.rename_to_match(&folder, &track).and_then(|renamed| {
+                any_renamed |= renamed.is_some();
+                let filename = renamed.as_deref().unwrap_or(&track.filename);
+                self.save_tags(&folder, &track, filename)
+            });
+            if let Err(error) = saved {
+                crate::log::log!("will save changes to {} later: {error}", track.id);
             }
+        }
+        any_renamed
+    }
+
+    /// Older versions of Hush put the artist and an ID in filenames. This renames those files
+    /// after their songs, once. Returns true if any files were renamed.
+    pub fn rename_old_files(&self) -> Result<bool> {
+        let _guard = self.lock_files();
+        if self.db.setting(RENAMED_SETTING)?.is_some() {
+            return Ok(false);
+        }
+        let folder = self.folder.get()?;
+        let (mut renamed, mut failed) = (0, 0);
+        // Oldest first, so the first song with a title gets the name without a number.
+        for track in self.db.tracks()?.iter().rev() {
+            match self.rename_to_match(&folder, track) {
+                Ok(Some(_)) => renamed += 1,
+                Ok(None) => {}
+                Err(error) => {
+                    crate::log::log!("didn't rename {}: {error}", track.filename);
+                    // Missing files can't be renamed, so they aren't tried again.
+                    if folder.join(&track.filename).exists() {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        if failed == 0 {
+            self.db.set_setting(RENAMED_SETTING, "1")?;
+        }
+        crate::log::log!("renamed {renamed} songs after their titles");
+        Ok(renamed > 0)
+    }
+
+    /// Renames an edited song's MP3 to match its title. Returns the new filename if it changed.
+    fn rename_to_match(&self, folder: &Path, track: &Track) -> Result<Option<String>> {
+        let from = folder.join(&track.filename);
+        if !from.exists() {
+            return self.finish_rename(folder, track);
+        }
+        let filename = self.free_filename(folder, &track.title, Some(track))?;
+        if filename == track.filename {
+            return Ok(None);
+        }
+        let to = folder.join(&filename);
+        files::move_new(&from, &to)?;
+        if let Err(error) = self.db.file_renamed(&track.id, &filename) {
+            // Otherwise, the song would appear to be missing.
+            let _ = files::move_new(&to, &from);
+            return Err(error.into());
+        }
+        Ok(Some(filename))
+    }
+
+    /// Finds the MP3 if Hush stopped after renaming it but before saving its new name. Renaming
+    /// doesn't change a file's size, so the size shows whether it's the same one.
+    fn finish_rename(&self, folder: &Path, track: &Track) -> Result<Option<String>> {
+        let taken = self.taken_filenames(Some(track))?;
+        for number in 1.. {
+            let filename = track_filename(&track.title, number);
+            let used = taken.contains(&filename.to_lowercase());
+            match folder.join(&filename).metadata() {
+                Ok(file) if !used && file.is_file() && file.len() as i64 == track.size => {
+                    self.db.file_renamed(&track.id, &filename)?;
+                    return Ok(Some(filename));
+                }
+                Err(_) if !used => break,
+                _ => {}
+            }
+        }
+        Err(Error::msg("its MP3 is missing"))
+    }
+
+    /// Prevents other threads from renaming or adding MP3s until the guard is dropped.
+    pub fn lock_files(&self) -> MutexGuard<'_, ()> {
+        self.changing_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns a filename for `title` that no other song or file has. `current` is the song
+    /// being renamed, if any. Call `lock_files` first, and keep the guard until the name is used.
+    pub fn free_filename(
+        &self,
+        folder: &Path,
+        title: &str,
+        current: Option<&Track>,
+    ) -> Result<String> {
+        let taken = self.taken_filenames(current)?;
+        let current = current.map(|track| track.filename.to_lowercase());
+        let mut number = 1;
+        loop {
+            let filename = track_filename(title, number);
+            let lower = filename.to_lowercase();
+            let is_current = current.as_ref() == Some(&lower);
+            if !taken.contains(&lower) && (is_current || !folder.join(&filename).exists()) {
+                return Ok(filename);
+            }
+            number += 1;
         }
     }
 
+    /// Lowercase filenames of all songs except `current`, including missing songs and downloads
+    /// that are still being added.
+    fn taken_filenames(&self, current: Option<&Track>) -> Result<HashSet<String>> {
+        let songs = self.db.tracks()?.into_iter();
+        let songs = songs.filter(|track| current.is_none_or(|current| current.id != track.id));
+        let downloads = self.db.finalizing_jobs()?.into_iter();
+        Ok(songs
+            .map(|track| track.filename)
+            .chain(downloads.map(|(_, track)| track.filename))
+            .map(|filename| filename.to_lowercase())
+            .collect())
+    }
+
     /// Changes a copy, checks it, then replaces the original.
-    fn save_tags(&self, folder: &Path, track: &Track) -> Result<()> {
-        let path = folder.join(&track.filename);
+    fn save_tags(&self, folder: &Path, track: &Track, filename: &str) -> Result<()> {
+        let path = folder.join(filename);
         let copy = files::temp_file(folder, "edit", &track.id)?;
         let result = (|| {
             std::fs::copy(&path, &copy)?;
@@ -144,12 +267,9 @@ impl Library {
     /// Adds MP3s in the library folder that aren't songs yet, such as songs whose library data
     /// was lost. Files are never changed, moved or renamed. Returns how many were added.
     pub fn import_new_files(&self) -> Result<usize> {
-        let _guard = self
-            .changing_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.lock_files();
         let folder = self.folder.get()?;
-        let known: std::collections::HashSet<String> = self
+        let known: HashSet<String> = self
             .db
             .tracks()?
             .into_iter()
@@ -241,10 +361,7 @@ impl Library {
     /// Permanently deletes a song and its MP3. If the MP3 can't be deleted, the song stays in
     /// the library. The player must not be using the file.
     pub fn delete(&self, track_id: &str) -> Result<()> {
-        let _guard = self
-            .changing_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.lock_files();
         let track = self.db.track(track_id)?;
         let folder = self.folder.get()?;
         files::remove_file_if_present(&folder.join(&track.filename))?;
@@ -256,10 +373,7 @@ impl Library {
     /// Restores a missing MP3 by copying `chosen` to its original filename. `chosen` isn't
     /// changed.
     pub fn restore_file(&self, track_id: &str, chosen: &Path) -> Result<()> {
-        let _guard = self
-            .changing_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.lock_files();
         let track = self.db.track(track_id)?;
         let folder = self.folder.get()?;
         let destination = folder.join(&track.filename);
@@ -384,10 +498,115 @@ mod tests {
     fn edits_update_the_mp3() {
         let s = setup();
         s.library.edit("t1", "새 제목", "Artist").unwrap();
-        assert_eq!(title(&s.mp3).as_deref(), Some("새 제목"));
+        let (track, path) = s.library.track_file("t1").unwrap();
+        assert_eq!(track.filename, "새 제목.mp3");
+        assert!(!s.mp3.exists(), "the file is renamed, not copied");
+        assert_eq!(title(&path).as_deref(), Some("새 제목"));
         assert!(s.library.db.tracks_with_dirty_tags().unwrap().is_empty());
-        let size = s.library.db.track("t1").unwrap().size;
-        assert_eq!(s.mp3.metadata().unwrap().len() as i64, size);
+        assert_eq!(path.metadata().unwrap().len() as i64, track.size);
+        assert_eq!(s.library.import_new_files().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_song_can_be_renamed_while_its_file_is_open() {
+        let s = setup();
+        // The player keeps the current song's file open.
+        let mut playing = std::fs::File::open(&s.mp3).unwrap();
+        s.library.edit("t1", "While playing", "").unwrap();
+        let (track, path) = s.library.track_file("t1").unwrap();
+        assert_eq!(track.filename, "While playing.mp3");
+        assert_eq!(title(&path).as_deref(), Some("While playing"));
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut playing, &mut rest).unwrap();
+        assert!(!rest.is_empty(), "the player can still read the song");
+    }
+
+    #[test]
+    fn changing_only_capital_letters_renames_the_file() {
+        let s = setup();
+        s.library.edit("t1", "Song", "").unwrap();
+        s.library.edit("t1", "SONG", "").unwrap();
+        let names: Vec<_> = std::fs::read_dir(s.dir.path().join("Library"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".mp3"))
+            .collect();
+        assert_eq!(names, ["SONG.mp3"]);
+        assert_eq!(s.library.db.track("t1").unwrap().filename, "SONG.mp3");
+    }
+
+    #[test]
+    fn renaming_never_replaces_another_file() {
+        let s = setup();
+        let other = s.mp3.with_file_name("taken.mp3");
+        std::fs::write(&other, "mine").unwrap();
+        s.library.edit("t1", "Taken", "").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+        let (track, path) = s.library.track_file("t1").unwrap();
+        assert_eq!(track.filename, "Taken (2).mp3");
+        assert_eq!(title(&path).as_deref(), Some("Taken"));
+
+        // Changing only the artist keeps the number.
+        s.library.edit("t1", "Taken", "Someone").unwrap();
+        assert_eq!(s.library.db.track("t1").unwrap().filename, "Taken (2).mp3");
+    }
+
+    #[test]
+    fn old_files_are_renamed_once() {
+        let s = setup();
+        let folder = s.dir.path().join("Library");
+        let second = folder.join("Artist - Song [0123abcd].mp3");
+        make_mp3(&s.library, 1, &second);
+        media::write_tags(&second, "Song", "Artist", None, None).unwrap();
+        s.library.import_new_files().unwrap();
+        let before = std::fs::read(&s.mp3).unwrap();
+
+        assert!(s.library.rename_old_files().unwrap());
+        let first = s.library.track_file("t1").unwrap().1;
+        assert_eq!(first, folder.join("Song.mp3"));
+        assert_eq!(std::fs::read(&first).unwrap(), before);
+        assert!(folder.join("Song (2).mp3").is_file());
+        assert!(!second.exists() && !s.mp3.exists());
+        assert_eq!(s.library.import_new_files().unwrap(), 0);
+        assert!(s.library.view().unwrap().tracks.iter().all(|t| !t.missing));
+
+        // Files the user adds later keep the names they chose.
+        let mine = folder.join("my own name.mp3");
+        make_mp3(&s.library, 1, &mine);
+        media::write_tags(&mine, "Different", "", None, None).unwrap();
+        s.library.import_new_files().unwrap();
+        assert!(!s.library.rename_old_files().unwrap());
+        assert!(mine.is_file());
+    }
+
+    #[test]
+    fn a_missing_song_keeps_its_filename_reserved() {
+        let s = setup();
+        s.library.edit("t1", "Same", "").unwrap();
+        let (track, path) = s.library.track_file("t1").unwrap();
+        std::fs::remove_file(path).unwrap();
+        let folder = s.dir.path().join("Library");
+        let free = |current| s.library.free_filename(&folder, "same", current).unwrap();
+        assert_eq!(free(None), "same (2).mp3");
+        assert_eq!(free(Some(&track)), "same.mp3");
+    }
+
+    #[test]
+    fn an_interrupted_rename_is_finished_later() {
+        let s = setup();
+        s.library.edit("t1", "Old", "").unwrap();
+        let (_, old) = s.library.track_file("t1").unwrap();
+        s.library.db.edit_track("t1", "New", "").unwrap();
+        // Another file has the first name, so this song got the second one.
+        std::fs::write(old.with_file_name("New.mp3"), "mine").unwrap();
+        let renamed = old.with_file_name("New (2).mp3");
+        std::fs::rename(&old, &renamed).unwrap();
+        assert!(missing(&s.library));
+
+        assert!(s.library.save_pending_tags());
+        assert!(!missing(&s.library));
+        assert_eq!(title(&renamed).as_deref(), Some("New"));
+        assert_eq!(s.library.import_new_files().unwrap(), 0);
     }
 
     #[test]
@@ -399,8 +618,9 @@ mod tests {
         assert_eq!(s.library.db.track("t1").unwrap().title, "Later");
 
         std::fs::rename(&elsewhere, &s.mp3).unwrap();
-        s.library.save_pending_tags();
-        assert_eq!(title(&s.mp3).as_deref(), Some("Later"));
+        assert!(s.library.save_pending_tags());
+        let (_, path) = s.library.track_file("t1").unwrap();
+        assert_eq!(title(&path).as_deref(), Some("Later"));
     }
 
     #[test]

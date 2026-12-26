@@ -209,10 +209,14 @@ fn start_player(app: &App, library: Arc<Library>, data_dir: &Path) -> Result<Sha
             Notice::PositionMs(position) => app_handle.emit("player-position", position),
             Notice::Error(message) => app_handle.emit("player-error", message),
             Notice::SongChanged => {
-                // Saves any tag edits that were waiting for the previous file to close. This
-                // can be slow, so it doesn't run on the player thread.
-                let library = notify_library.clone();
-                std::thread::spawn(move || library.save_pending_tags());
+                // Saves any edits that were waiting for the previous file to close. This can be
+                // slow, so it doesn't run on the player thread.
+                let (library, app) = (notify_library.clone(), app_handle.clone());
+                std::thread::spawn(move || {
+                    if library.save_pending_tags() {
+                        let _ = app.emit(commands::LIBRARY_CHANGED, ());
+                    }
+                });
                 Ok(())
             }
             Notice::NowPlaying {

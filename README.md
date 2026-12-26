@@ -30,7 +30,7 @@ Only save content that you own or have permission to download. Many sites, inclu
 | Songs | `Music\Hush\Library`, as normal 192 kbps MP3s. If your Music folder is in OneDrive, Hush asks you to choose another folder. |
 | Playlists, likes, queue, settings and small cover images | `%LOCALAPPDATA%\app.hush.player` |
 
-Use Hush to rename or delete songs. If you move an MP3 yourself, Hush marks the song **Missing**. To add the MP3 back, open the song's menu and choose **Find file**.
+Use Hush to rename or delete songs. Each MP3 is named after its song, so changing a title also renames the file. If you move an MP3 yourself, Hush marks the song **Missing**. To add the MP3 back, open the song's menu and choose **Find file**.
 
 **Back up:** close Hush, then copy both folders. Don't copy only `hush.db`, because recent changes may be in the files beside it. To restore the backup, close Hush and put both folders back in their original locations.
 

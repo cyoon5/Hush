@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
-use hush_core::filenames::track_filename;
 use hush_core::jobs::{Job, JobState, NewTrack};
 use hush_core::youtube;
 
@@ -205,7 +204,7 @@ impl Downloads {
             if self.is_expected_mp3(&destination, &track) {
                 db.finish_job(&job.id)?;
             } else {
-                // Starts over under a new filename and leaves any existing file alone.
+                // Starts over and leaves any existing file alone.
                 db.requeue_job(&job.id)?;
             }
             changed = true;
@@ -214,7 +213,11 @@ impl Downloads {
         for job in db.jobs()? {
             files::remove_dir_if_present(&files::work_dir(folder, &job.id))?;
         }
-        self.library.save_pending_tags();
+        changed |= self.library.save_pending_tags();
+        match self.library.rename_old_files() {
+            Ok(renamed) => changed |= renamed,
+            Err(error) => crate::log::log!("couldn't rename older songs: {error}"),
+        }
         match self.library.import_new_files() {
             Ok(added) => changed |= added > 0,
             Err(error) => crate::log::log!("couldn't check the library folder: {error}"),
@@ -312,8 +315,6 @@ impl Downloads {
         let source = hush_core::youtube::watch_url(&job.youtube_id);
         media::write_tags(mp3, &title, &artist, cover, Some(&source))?;
         let duration_ms = media::check_mp3(tools, mp3, cancel)?;
-        let filename = track_filename(&artist, &title, track_id);
-        let destination = folder.join(&filename);
         // Makes sure the audio is on disk before the database refers to it.
         std::fs::OpenOptions::new()
             .write(true)
@@ -323,6 +324,9 @@ impl Downloads {
 
         // From here, a crash can be recovered, and it's too late to cancel.
         cancel.check()?;
+        let _guard = self.library.lock_files();
+        let filename = self.library.free_filename(folder, &title, None)?;
+        let destination = folder.join(&filename);
         db.begin_finalizing(
             &job.id,
             &NewTrack {
@@ -423,11 +427,7 @@ mod tests {
             (track.title.as_str(), track.artist.as_str()),
             ("밤: 편지?", "아이유")
         );
-        assert!(
-            track.filename.starts_with("아이유 - 밤 편지 ["),
-            "{}",
-            track.filename
-        );
+        assert_eq!(track.filename, "밤 편지.mp3");
         assert!(
             (2900..3300).contains(&track.duration_ms),
             "{}",

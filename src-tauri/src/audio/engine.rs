@@ -384,11 +384,22 @@ impl<O: Output, N: FnMut(Notice)> Engine<O, N> {
         position: Duration,
         play: bool,
     ) -> std::result::Result<(), OutputError> {
-        let (_, path): (Track, PathBuf) = self
-            .library
+        let path = self.song_path(track_id)?;
+        match self.output.load(&path, position, play) {
+            // An edit may have renamed the file just before it was opened.
+            Err(OutputError::File(message)) => match self.song_path(track_id)? {
+                renamed if renamed != path => self.output.load(&renamed, position, play),
+                _ => Err(OutputError::File(message)),
+            },
+            result => result,
+        }
+    }
+
+    fn song_path(&self, track_id: &str) -> std::result::Result<PathBuf, OutputError> {
+        self.library
             .track_file(track_id)
-            .map_err(|e| OutputError::File(e.to_string()))?;
-        self.output.load(&path, position, play)
+            .map(|(_, path)| path)
+            .map_err(|e| OutputError::File(e.to_string()))
     }
 
     fn set_playing(&mut self, playing: bool) {

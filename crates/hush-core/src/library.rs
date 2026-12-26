@@ -86,7 +86,8 @@ impl Db {
         )?)
     }
 
-    /// Changes a song's details and marks its MP3 tags for updating. The filename never changes.
+    /// Changes a song's details and marks its MP3 for updating. The filename changes
+    /// once the file itself has been renamed.
     pub fn edit_track(&self, id: &str, title: &str, artist: &str) -> Result<()> {
         let title = clean_text(title, MAX_NAME_CHARS);
         if title.is_empty() {
@@ -107,6 +108,15 @@ impl Db {
             params![id, revision, size],
         )?;
         Ok(())
+    }
+
+    /// Records that the MP3 was renamed. This applies even if the song has been edited again
+    /// since, because it describes the file as it is now.
+    pub fn file_renamed(&self, id: &str, filename: &str) -> Result<()> {
+        expect_changed(self.conn().execute(
+            "UPDATE tracks SET filename = ?2 WHERE id = ?1",
+            params![id, filename],
+        )?)
     }
 
     /// Records that a missing MP3 was put back. Its tags may be different, so they are updated.
@@ -173,7 +183,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn edits_keep_the_filename_and_mark_tags_dirty() {
+    fn edits_mark_tags_dirty_until_the_file_is_updated() {
         let db = Db::open_in_memory().unwrap();
         add_track(&db, "t1", "v1");
         db.edit_track("t1", "  New\n title ", "").unwrap();
@@ -184,7 +194,7 @@ pub(crate) mod tests {
             (track.title.as_str(), track.artist.as_str()),
             ("New title", "")
         );
-        assert_eq!(track.filename, "t1.mp3");
+        assert_eq!(track.filename, "t1.mp3", "the file hasn't been renamed yet");
         assert!(track.liked);
         assert_eq!(db.tracks_with_dirty_tags().unwrap().len(), 1);
         assert!(db.edit_track("t1", " \n ", "x").is_err());
