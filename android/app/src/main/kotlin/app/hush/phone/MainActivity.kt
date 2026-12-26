@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
@@ -216,7 +215,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                         TextButton({ dialog = PlaylistDialog.Delete(playlist) }) { Text("Delete") }
                     }
                 }
-                tab == Tab.Playlists -> LazyColumn(Modifier.fillMaxSize()) {
+                tab == Tab.Playlists -> ScrollList(Modifier.fillMaxSize()) {
                     item {
                         Row(
                             Modifier
@@ -305,7 +304,7 @@ private fun TrackList(
 ) {
     var query by rememberSaveable(title) { mutableStateOf("") }
     val shown = remember(songs, query) { songs.search(query) }
-    LazyColumn(Modifier.fillMaxSize()) {
+    ScrollList(Modifier.fillMaxSize()) {
         item {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold)

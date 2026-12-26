@@ -178,7 +178,7 @@ fun SongPicker(playlist: Playlist, tracks: List<Track>, files: LibraryFiles, onA
     }
     val shown = remember(songs, query) { songs.search(query) }
     Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.weight(1f)) {
+        ScrollList(Modifier.weight(1f).fillMaxWidth()) {
             item {
                 Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
                     Text("Add to ${playlist.name}", fontSize = 28.sp, fontWeight = FontWeight.Bold)
