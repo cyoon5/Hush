@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -19,8 +20,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
+import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.MainScope
@@ -56,7 +61,10 @@ class PlaybackService : MediaSessionService() {
             .build()
         restoreModes(player)
         player.addListener(QueueRules(player))
-        scope.launch { (application as HushApp).library.collect { removeDeleted(player, it) } }
+        scope.launch { (application as HushApp).library.collect {
+            removeDeleted(player, it)
+            showLike(player)
+        } }
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -65,7 +73,7 @@ class PlaybackService : MediaSessionService() {
         )
         session = MediaSession.Builder(this, player)
             .setSessionActivity(openApp)
-            .setCallback(FindSongs())
+            .setCallback(Requests())
             .build()
     }
 
@@ -122,6 +130,7 @@ class PlaybackService : MediaSessionService() {
             val song = mediaItem?.mediaId ?: return
             val another = lastSong != null && lastSong != song
             lastSong = song
+            showLike(player)
             if (another && player.repeatMode == Player.REPEAT_MODE_ONE) {
                 player.repeatMode = Player.REPEAT_MODE_ALL
             }
@@ -142,8 +151,46 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    /** The screens only send song IDs. This finds their files and details. */
-    private inner class FindSongs : MediaSession.Callback {
+    private fun isLiked(id: String) = (application as HushApp).library.value.tracks.any { it.id == id && it.liked }
+
+    /** Shows a heart for the current song on the lock screen and in the notification. */
+    private fun showLike(player: Player) {
+        val liked = isLiked(player.currentMediaItem?.mediaId ?: return)
+        val icon = if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+        val heart = CommandButton.Builder(icon)
+            .setDisplayName(if (liked) "Unlike" else "Like")
+            .setSessionCommand(LIKE)
+            .build()
+        session?.setMediaButtonPreferences(listOf(heart))
+    }
+
+    private inner class Requests : MediaSession.Callback {
+        /** Allows the heart, as well as everything that's normally allowed. */
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().add(LIKE).build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                .setAvailableSessionCommands(commands)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            val song = session.player.currentMediaItem?.mediaId
+            if (customCommand != LIKE || song == null) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            (application as HushApp).setLiked(song, !isLiked(song))
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
+        /** The screens only send song IDs. This finds their files and details. */
         override fun onAddMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -186,6 +233,10 @@ class PlaybackService : MediaSessionService() {
         }
         session = null
         super.onDestroy()
+    }
+
+    private companion object {
+        val LIKE = SessionCommand("app.hush.phone.LIKE", Bundle.EMPTY)
     }
 }
 

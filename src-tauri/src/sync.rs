@@ -1,8 +1,8 @@
 //! Shares the library with the Hush phone app over the home network.
 //!
-//! This is a small web server. Apart from changing likes, it is read-only. It is off until the
-//! user turns it on, only answers devices on the same network, and only answers those that send
-//! the pairing code.
+//! This is a small web server. Phones can change likes and playlists, but never songs. It is off
+//! until the user turns it on, only answers devices on the same network, and only answers those
+//! that send the pairing code.
 //!
 //! Connections are encrypted with TLS. The PC makes its own certificate, and the QR code holds the
 //! certificate's fingerprint. The phone checks it before sending anything, so it only ever talks
@@ -17,7 +17,7 @@ use std::time::Duration;
 use hush_core::Db;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::library::Library;
@@ -334,6 +334,7 @@ struct Request {
     method: String,
     path: String,
     code: String,
+    body: Vec<u8>,
 }
 
 fn read_request(stream: &mut impl Read) -> io::Result<Request> {
@@ -344,6 +345,7 @@ fn read_request(stream: &mut impl Read) -> io::Result<Request> {
     let mut next = || parts.next().unwrap_or_default().to_string();
     let (method, path) = (next(), next());
     let mut code = String::new();
+    let mut length = 0_u64;
     loop {
         line.clear();
         if lines.read_line(&mut line)? == 0 {
@@ -351,11 +353,24 @@ fn read_request(stream: &mut impl Read) -> io::Result<Request> {
         }
         let header = line.trim_end();
         if header.is_empty() {
-            return Ok(Request { method, path, code });
+            // Requests are small, so anything longer than the limit is cut short and refused.
+            let mut body = Vec::new();
+            lines.take(length).read_to_end(&mut body)?;
+            if body.len() as u64 != length {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Ok(Request {
+                method,
+                path,
+                code,
+                body,
+            });
         }
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("x-hush-code") {
                 code = value.trim().to_string();
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().map_err(io::Error::other)?;
             }
         }
     }
@@ -399,6 +414,20 @@ fn answer(
             on_change();
             return reply(stream, "200 OK", "text/plain", b"");
         }
+        if let ["v1", "playlists", id, action] = parts[..] {
+            return match change_playlist(&library.db, id, action, &request.body) {
+                Ok(()) => {
+                    on_change();
+                    reply(stream, "200 OK", "text/plain", b"")
+                }
+                Err(hush_core::Error::NotFound) => not_found(stream),
+                Err(hush_core::Error::Invalid(problem)) => {
+                    reply(stream, "400 Bad Request", "text/plain", problem.as_bytes())
+                }
+                // The phone keeps the change and tries again later.
+                Err(_) => reply(stream, "500 Internal Server Error", "text/plain", b""),
+            };
+        }
     }
     if request.method != "GET" {
         return reply(stream, "405 Method Not Allowed", "text/plain", b"");
@@ -425,6 +454,28 @@ fn answer(
             Err(_) => not_found(stream),
         },
         _ => not_found(stream),
+    }
+}
+
+/// A change to a playlist. Each action only uses some of these.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PlaylistChange {
+    name: String,
+    entry_id: String,
+    track_id: String,
+}
+
+fn change_playlist(db: &Db, id: &str, action: &str, body: &[u8]) -> hush_core::Result<()> {
+    let change: PlaylistChange =
+        serde_json::from_slice(body).map_err(|e| hush_core::Error::Invalid(e.to_string()))?;
+    match action {
+        "create" => db.create_phone_playlist(id, &change.name),
+        "rename" => db.rename_playlist(id, &change.name),
+        "delete" => db.delete_playlist(id),
+        "add" => db.add_phone_entry(id, &change.entry_id, &change.track_id),
+        "remove" => db.remove_playlist_entry(&change.entry_id),
+        _ => Err(hush_core::Error::NotFound),
     }
 }
 
@@ -483,6 +534,8 @@ struct SharedPlaylist {
     id: String,
     name: String,
     track_ids: Vec<String>,
+    /// One for each song above. Tells apart two copies of a song in the same playlist.
+    entry_ids: Vec<String>,
 }
 
 fn library_json(library: &Library) -> Result<Vec<u8>> {
@@ -495,7 +548,8 @@ fn library_json(library: &Library) -> Result<Vec<u8>> {
         playlists.push(SharedPlaylist {
             id: playlist.id,
             name: playlist.name,
-            track_ids: entries.into_iter().map(|entry| entry.track_id).collect(),
+            track_ids: entries.iter().map(|e| e.track_id.clone()).collect(),
+            entry_ids: entries.into_iter().map(|e| e.id).collect(),
         });
     }
     let shared = SharedLibrary {
@@ -648,9 +702,18 @@ mod tests {
 
     /// Returns the status code and body.
     fn request(sharing: &Sharing, code: &str, line: &str) -> (u16, String) {
+        send(sharing, code, line, "")
+    }
+
+    fn send(sharing: &Sharing, code: &str, line: &str, body: &str) -> (u16, String) {
         let fingerprint = Identity::load(&sharing.library.db).unwrap().fingerprint();
         let mut stream = client(sharing, fingerprint);
-        write!(stream, "{line} HTTP/1.1\r\nX-Hush-Code: {code}\r\n\r\n").unwrap();
+        write!(
+            stream,
+            "{line} HTTP/1.1\r\nX-Hush-Code: {code}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
@@ -710,6 +773,45 @@ mod tests {
         assert_eq!(post(&s.code, "/v1/tracks/nope/like"), 404);
         assert_eq!(post(&s.code, "/v1/library"), 405);
         assert_eq!(s.changes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_paired_phone_can_change_playlists() {
+        let s = setup();
+        let db = &s.sharing.library.db;
+        let id = uuid::Uuid::new_v4().to_string();
+        let entry = uuid::Uuid::new_v4().to_string();
+        let post = |code: &str, action: &str, body: &str| {
+            let line = format!("POST /v1/playlists/{id}/{action}");
+            send(&s.sharing, code, &line, body).0
+        };
+        let add = format!(r#"{{"entryId":"{entry}","trackId":"t1"}}"#);
+        assert_eq!(post("WRONG", "create", r#"{"name":"여행"}"#), 401);
+        assert_eq!(post(&s.code, "add", &add), 404);
+        assert_eq!(post(&s.code, "create", r#"{"name":"여행"}"#), 200);
+        assert_eq!(post(&s.code, "add", &add), 200);
+        assert_eq!(db.playlists().unwrap()[1].name, "여행");
+        assert_eq!(db.playlist_entries(&id).unwrap()[0].id, entry);
+        let shared = request(&s.sharing, &s.code, "GET /v1/library").1;
+        let shared: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        assert_eq!(
+            shared["playlists"][1]["entryIds"],
+            serde_json::json!([entry])
+        );
+
+        assert_eq!(post(&s.code, "rename", r#"{"name":"Trip"}"#), 200);
+        assert_eq!(db.playlists().unwrap()[1].name, "Trip");
+        assert_eq!(post(&s.code, "rename", r#"{"name":" "}"#), 400);
+        assert_eq!(post(&s.code, "rename", "not json"), 400);
+        assert_eq!(post(&s.code, "explode", "{}"), 404);
+        assert_eq!(post(&s.code, "remove", &add), 200);
+        assert_eq!(post(&s.code, "remove", &add), 404);
+        assert!(db.playlist_entries(&id).unwrap().is_empty());
+        assert_eq!(post(&s.code, "delete", "{}"), 200);
+        assert_eq!(db.playlists().unwrap().len(), 1);
+        // Songs themselves are never changed.
+        assert_eq!(db.tracks().unwrap().len(), 1);
+        assert_eq!(s.changes.load(Ordering::SeqCst), 5);
     }
 
     #[test]

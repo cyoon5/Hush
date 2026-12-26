@@ -16,8 +16,8 @@ class PlaybackTest {
 
     @Test
     fun `search matches every word in the title or artist`() {
-        val songs = listOf(track("Café del Mar", "Energy 52"), track("밤편지", "IU"), track("Mars", "Someone"))
-        fun find(query: String) = songs.search(query).map { it.title }
+        val songs = listOf(track("Café del Mar", "Energy 52"), track("밤편지", "IU"), track("Mars", "Someone")).map { Song(it) }
+        fun find(query: String) = songs.search(query).map { it.track.title }
         assertEquals(songs, songs.search("  "))
         assertEquals(listOf("Café del Mar"), find("CAFE energy"))
         assertEquals(listOf("밤편지"), find("밤편"))

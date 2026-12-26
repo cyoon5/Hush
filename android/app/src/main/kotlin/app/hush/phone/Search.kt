@@ -10,10 +10,10 @@ private fun normalize(text: String) =
     Normalizer.normalize(text, Normalizer.Form.NFKD).replace(ACCENTS, "").lowercase()
 
 /** Keeps songs whose title or artist contains every search word, like desktop Hush. */
-fun List<Track>.search(query: String): List<Track> {
+fun List<Song>.search(query: String): List<Song> {
     val words = normalize(query).split(SPACES).filter { it.isNotEmpty() }
     if (words.isEmpty()) return this
-    return filter { track ->
+    return filter { (track) ->
         val text = normalize("${track.title} ${track.artist}")
         words.all { it in text }
     }

@@ -29,6 +29,14 @@ fn clean_name(name: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Phones choose the IDs of what they create, so they must look like Hush's own.
+fn check_id(id: &str) -> Result<()> {
+    match uuid::Uuid::parse_str(id) {
+        Ok(uuid) if uuid.to_string() == id => Ok(()),
+        _ => Err(Error::invalid("That ID isn't valid.")),
+    }
+}
+
 fn bump(tx: &Transaction, playlist_id: &str) -> Result<()> {
     expect_changed(tx.execute(
         "UPDATE playlists SET revision = revision + 1 WHERE id = ?1",
@@ -74,6 +82,17 @@ impl Db {
             params![id, clean_name(name)?],
         )?;
         Ok(id)
+    }
+
+    /// Creates a playlist that was made on a phone. Does nothing if it's already here, because
+    /// the phone tries again if it missed the reply.
+    pub fn create_phone_playlist(&self, id: &str, name: &str) -> Result<()> {
+        check_id(id)?;
+        self.conn().execute(
+            "INSERT INTO playlists (id, name) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
+            params![id, clean_name(name)?],
+        )?;
+        Ok(())
     }
 
     pub fn rename_playlist(&self, id: &str, name: &str) -> Result<()> {
@@ -125,6 +144,26 @@ impl Db {
                 params![new_id(), playlist_id, track_id, position],
             )?)?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Adds one song to the end, from a phone. Does nothing if that entry is already here.
+    pub fn add_phone_entry(&self, playlist_id: &str, entry_id: &str, track_id: &str) -> Result<()> {
+        check_id(entry_id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if playlist_of(&tx, entry_id).is_ok() {
+            return Ok(());
+        }
+        bump(&tx, playlist_id)?;
+        expect_changed(tx.execute(
+            "INSERT INTO playlist_entries (id, playlist_id, track_id, position)
+             SELECT ?1, ?2, id, (SELECT coalesce(max(position) + 1, 0)
+                                 FROM playlist_entries WHERE playlist_id = ?2)
+             FROM tracks WHERE id = ?3",
+            params![entry_id, playlist_id, track_id],
+        )?)?;
         tx.commit()?;
         Ok(())
     }
@@ -198,6 +237,30 @@ mod tests {
         assert_eq!(order(&db, &mix), ["b", "c", "a"]);
         db.add_to_playlist(&mix, &["b".into()]).unwrap();
         assert_eq!(order(&db, &mix), ["b", "c", "a", "b"]);
+    }
+
+    #[test]
+    fn changes_from_a_phone_can_be_repeated() {
+        let db = Db::open_in_memory().unwrap();
+        add_track(&db, "a", "a");
+        add_track(&db, "b", "b");
+        let (mix, first, second) = (crate::new_id(), crate::new_id(), crate::new_id());
+        for _ in 0..2 {
+            db.create_phone_playlist(&mix, "Mix").unwrap();
+            db.add_phone_entry(&mix, &first, "a").unwrap();
+            db.add_phone_entry(&mix, &second, "b").unwrap();
+        }
+        assert_eq!(db.playlists().unwrap().len(), 1);
+        assert_eq!(order(&db, &mix), ["a", "b"]);
+
+        assert!(db.create_phone_playlist("not-an-id", "Mix").is_err());
+        assert!(db.create_phone_playlist(&crate::new_id(), " ").is_err());
+        assert!(db.add_phone_entry(&mix, "not-an-id", "a").is_err());
+        let gone = db.add_phone_entry(&mix, &crate::new_id(), "gone");
+        assert!(matches!(gone, Err(Error::NotFound)));
+        let gone = db.add_phone_entry(&crate::new_id(), &crate::new_id(), "a");
+        assert!(matches!(gone, Err(Error::NotFound)));
+        assert_eq!(order(&db, &mix), ["a", "b"]);
     }
 
     #[test]

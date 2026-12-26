@@ -29,8 +29,8 @@ Your music and library data stay on your own devices.
 
 - **Sync over Wi-Fi:** Copies new songs, playlists and likes from your PC, and removes songs you deleted there. It asks first if most of your songs would be removed.
 - **Works away from home:** Songs are stored on the phone, so they play without a connection.
-- **Likes go both ways:** Liking a song on the phone also likes it on the PC at the next sync.
-- **Player:** Background playback, a full-screen player, search, shuffle, repeat and the same balanced volume as the PC.
+- **Changes go both ways:** Make and edit playlists or like songs on the phone, and the PC gets the changes too. Changes made away from home are sent at the next sync.
+- **Player:** Background playback, lock screen controls with a like button, a full-screen player, search, shuffle, repeat and the same balanced volume as the PC.
 - **Private connection:** Pair by scanning a QR code. Syncing is encrypted, and the phone only accepts the PC it was paired with.
 
 ## Tech stack
@@ -98,7 +98,7 @@ flowchart TD
 1. In Hush on your PC, open **Settings**, find **Phone** and click **Turn on**. If Windows Firewall asks, allow Hush.
 2. In the phone app, tap **Scan code** and scan the QR code on your PC.
 
-Both devices need to be on the same network, with Hush open on the PC. After that, the phone syncs each time you open the app, or when you tap **Sync**. Keep the QR code private, because it lets a phone copy your songs. **New code** disconnects phones that used the old one.
+Both devices need to be on the same network, with Hush open on the PC. After that, the phone syncs each time you open the app, or when you tap **Sync**. Keep the QR code private, because it lets a phone copy your songs and change your likes and playlists. **New code** disconnects phones that used the old one.
 
 If your PC's address changes, scan the code again.
 

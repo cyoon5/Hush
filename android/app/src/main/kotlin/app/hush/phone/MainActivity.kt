@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -27,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -45,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -147,6 +150,9 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.Library) }
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     val playlist = library.playlists.find { it.id == playlistId }
+    /** Whether songs are being chosen for the open playlist. */
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var dialog by remember { mutableStateOf<PlaylistDialog?>(null) }
     var playerOpen by rememberSaveable { mutableStateOf(false) }
     var source by rememberSaveable { mutableStateOf("Now playing") }
     val focus = LocalFocusManager.current
@@ -158,12 +164,12 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
         app.sync()
         onStopOrDispose { }
     }
-    BackHandler(enabled = playlist != null) { playlistId = null }
+    BackHandler(enabled = playlist != null) { if (picking) picking = false else playlistId = null }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Tab.entries.forEach {
-                TextButton(onClick = { tab = it; playlistId = null }) {
+                TextButton(onClick = { tab = it; playlistId = null; picking = false }) {
                     Text(
                         it.label,
                         color = if (it == tab) Color(0xFFEDEDED) else Color(0xFF6E6E6E),
@@ -188,29 +194,63 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                     play()
                 }
             }
+            val add: (Song) -> Unit = { dialog = PlaylistDialog.AddSong(it.track.id) }
             when {
-                playlist != null ->
-                    TrackList(playlist.name, library.tracksIn(playlist), app.files, playing?.id, play)
+                playlist != null && picking -> SongPicker(playlist, library.tracks, app.files) {
+                    app.addToPlaylist(playlist.id, it)
+                    picking = false
+                }
+                playlist != null -> TrackList(
+                    playlist.name,
+                    library.songsIn(playlist),
+                    app.files,
+                    playing?.id,
+                    play,
+                    add,
+                    onRemove = { app.removeFromPlaylist(playlist.id, it) },
+                ) {
+                    // Lines the first button's text up with the title.
+                    Row(Modifier.offset(x = (-12).dp)) {
+                        TextButton({ picking = true }) { Text("Add songs") }
+                        TextButton({ dialog = PlaylistDialog.Rename(playlist) }) { Text("Rename") }
+                        TextButton({ dialog = PlaylistDialog.Delete(playlist) }) { Text("Delete") }
+                    }
+                }
                 tab == Tab.Playlists -> LazyColumn(Modifier.fillMaxSize()) {
+                    item {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { dialog = PlaylistDialog.Create() }
+                                .padding(20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(painterResource(R.drawable.ic_add), null, Modifier.size(20.dp))
+                            Text("New playlist", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                     items(library.playlists, key = { it.id }) {
                         Row(
                             Modifier.fillMaxWidth().clickable { playlistId = it.id }.padding(20.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(it.name, fontWeight = FontWeight.SemiBold)
-                            Text("${library.tracksIn(it).size}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("${library.songsIn(it).size}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
-                tab == Tab.Liked ->
-                    TrackList("Liked", library.tracks.filter { it.liked }, app.files, playing?.id, play)
-                else -> TrackList("Library", library.tracks, app.files, playing?.id, play)
+                else -> {
+                    val tracks = if (tab == Tab.Liked) library.tracks.filter { it.liked } else library.tracks
+                    TrackList(tab.label, tracks.map { Song(it) }, app.files, playing?.id, play, add)
+                }
             }
         }
         if (player != null && playing != null) {
             MiniPlayer(player, playing, app.files, liked, onLike, onOpen = { playerOpen = true })
         }
     }
+    PlaylistDialogs(dialog, library.playlists, app, onChange = { dialog = it }) { playlistId = it }
     if (player != null && playing != null) {
         PlayerScreen(
             open = playerOpen,
@@ -254,48 +294,56 @@ private fun SyncStatus(sync: SyncState, app: HushApp) {
 @Composable
 private fun TrackList(
     title: String,
-    tracks: List<Track>,
+    songs: List<Song>,
     files: LibraryFiles,
     playingId: String?,
     /** Gets the list's name, its songs and the chosen song's place. */
     onPlay: (String, List<Track>, Int) -> Unit,
+    onAdd: (Song) -> Unit,
+    onRemove: ((Song) -> Unit)? = null,
+    buttons: @Composable () -> Unit = {},
 ) {
     var query by rememberSaveable(title) { mutableStateOf("") }
-    val shown = remember(tracks, query) { tracks.search(query) }
+    val shown = remember(songs, query) { songs.search(query) }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    if (tracks.size == 1) "1 song" else "${tracks.size} songs",
+                    if (songs.size == 1) "1 song" else "${songs.size} songs",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (tracks.isNotEmpty()) SearchBox(query) { query = it }
-                if (shown.isEmpty() && tracks.isNotEmpty()) {
+                buttons()
+                if (songs.isNotEmpty()) SearchBox(query) { query = it }
+                if (shown.isEmpty() && songs.isNotEmpty()) {
                     Text("No songs match your search.", Modifier.padding(top = 16.dp))
                 }
             }
         }
         // A playlist can hold the same song twice, so its place is what identifies a row.
-        itemsIndexed(shown) { index, track ->
+        itemsIndexed(shown) { index, song ->
+            val track = song.track
             Row(
                 Modifier
                     .fillMaxWidth()
                     .background(if (track.id == playingId) Color(0xFF161616) else Color.Black)
-                    .clickable { onPlay(title, shown, index) }
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .clickable { onPlay(title, shown.map { it.track }, index) }
+                    .padding(start = 20.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Cover(files.cover(track.id), Modifier.size(48.dp))
                 Names(track.title, track.artist, Modifier.weight(1f).padding(horizontal = 14.dp))
                 Text(time(track.durationMs), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                // Entries from an older Hush on the PC can't be removed.
+                val remove = onRemove?.takeIf { song.entryId != null }?.let { { it(song) } }
+                SongMenu(track.title, onAdd = { onAdd(song) }, remove)
             }
         }
     }
 }
 
 @Composable
-private fun SearchBox(query: String, onChange: (String) -> Unit) {
+fun SearchBox(query: String, onChange: (String) -> Unit) {
     val focus = LocalFocusManager.current
     OutlinedTextField(
         value = query,

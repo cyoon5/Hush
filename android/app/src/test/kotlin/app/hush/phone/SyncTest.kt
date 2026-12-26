@@ -1,7 +1,9 @@
 package app.hush.phone
 
+import app.hush.phone.PlaylistChange.Action
 import com.sun.net.httpserver.HttpsConfigurator
 import com.sun.net.httpserver.HttpsServer
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,7 +57,9 @@ class SyncTest {
     private var missing = emptySet<String>()
     private var cutOff = emptySet<String>()
     private var audio = "audio"
+    private var olderPc = false
     private val likes = PendingLikes(null) {}
+    private val playlists = PendingPlaylists(null) {}
     private val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         httpsConfigurator = HttpsConfigurator(TestCertificate.server)
         createContext("/") { exchange ->
@@ -66,6 +70,14 @@ class SyncTest {
                 exchange.requestHeaders.getFirst("X-Hush-Code") != "CODE" -> null to 401
                 path == "/v1/library" -> library.toJson() to 200
                 id in missing -> null to 404
+                "/playlists/" in path && olderPc -> null to 405
+                "/playlists/" in path -> {
+                    val change = PlaylistChange.fromJson(JSONObject(exchange.requestBody.reader().readText()))
+                    assertEquals("/v1/playlists/${change.playlistId}/${change.action}", path)
+                    val known = change.action == Action.create || library.playlists.any { it.id == change.playlistId }
+                    library = library.copy(playlists = change.applyTo(library.playlists))
+                    if (known) "" to 200 else null to 404
+                }
                 exchange.requestMethod == "POST" -> {
                     val liked = path.endsWith("/like")
                     library = library.copy(tracks = library.tracks.map { if (it.id == id) it.copy(liked = liked) else it })
@@ -98,13 +110,13 @@ class SyncTest {
         Pc("127.0.0.1:${server.address.port}", code, fingerprint)
 
     private fun sync(pc: Pc = pc(), removals: Removals = Removals(), onLibrary: (Library) -> Unit = {}) =
-        Sync(pc, files, likes).run(files.load(), removals, onLibrary = onLibrary)
+        Sync(pc, files, likes, playlists).run(files.load(), removals, onLibrary = onLibrary)
 
     private fun ids() = files.load().tracks.map { it.id }
 
     @Test
     fun `only new songs are downloaded`() {
-        library = Library(listOf(track("a"), track("b")), listOf(Playlist("p", "Mix", listOf("b", "a", "b"))))
+        library = Library(listOf(track("a"), track("b")), listOf(Playlist("p", "Mix", listOf(Entry("1", "b"), Entry("2", "a"), Entry("3", "b")))))
         assertEquals(SyncResult(added = 2, removed = 0, failed = 0), sync())
         assertEquals("a audio", files.audio("a").readText())
         assertEquals("b cover", files.cover("b").readText())
@@ -210,6 +222,58 @@ class SyncTest {
     }
 
     @Test
+    fun `playlists made on the phone reach the PC`() {
+        library = Library(listOf(track("a"), track("b")))
+        sync()
+        val changes = listOf(
+            PlaylistChange("p", Action.create, "Mix"),
+            PlaylistChange("p", Action.add, entry = Entry("1", "a")),
+            PlaylistChange("p", Action.add, entry = Entry("2", "b")),
+            PlaylistChange("p", Action.add, entry = Entry("3", "a")),
+            PlaylistChange("p", Action.remove, entry = Entry("1", "a")),
+            PlaylistChange("p", Action.rename, "여행 mix"),
+        )
+        playlists.add(changes)
+        val expected = listOf(Playlist("p", "여행 mix", listOf(Entry("2", "b"), Entry("3", "a"))))
+        assertEquals(expected, playlists.applyTo(files.load()).playlists)
+        // Applying them again, such as after a restart, changes nothing.
+        assertEquals(expected, playlists.applyTo(playlists.applyTo(files.load())).playlists)
+
+        // An older PC doesn't stop songs from syncing, and gets the changes once it's updated.
+        olderPc = true
+        library = library.copy(tracks = library.tracks + track("c"))
+        assertEquals(SyncResult(added = 1, pcTooOld = true), sync())
+        assertEquals(changes, playlists.all())
+        olderPc = false
+        assertEquals(SyncResult(), sync())
+        assertTrue(playlists.all().isEmpty())
+        assertEquals(expected, library.playlists)
+        assertEquals(expected, files.load().playlists)
+
+        // Deleting it on the PC wins over a change on the phone.
+        library = library.copy(playlists = emptyList())
+        playlists.add(listOf(PlaylistChange("p", Action.rename, "New")))
+        assertEquals(SyncResult(), sync())
+        assertTrue(playlists.all().isEmpty() && files.load().playlists.isEmpty())
+    }
+
+    @Test
+    fun `playlist changes survive closing the app`() {
+        var saved: String? = null
+        val changes = listOf(
+            PlaylistChange("p", Action.create, "Mix"),
+            PlaylistChange("p", Action.add, entry = Entry("1", "a")),
+            PlaylistChange("p", Action.delete),
+        )
+        PendingPlaylists(null) { saved = it }.add(changes)
+        val after = PendingPlaylists(saved) { saved = it }
+        assertEquals(changes, after.all())
+        changes.forEach(after::sent)
+        assertTrue(PendingPlaylists(saved) {}.all().isEmpty())
+        assertTrue(PendingPlaylists("damaged") {}.all().isEmpty())
+    }
+
+    @Test
     fun `nothing is sent to a different PC`() {
         library = Library(listOf(track("a")))
         val error = assertThrows(SyncException::class.java) { sync(pc(fingerprint = "0".repeat(64))) }
@@ -286,18 +350,18 @@ class SyncTest {
         val text = System.getenv("HUSH_TEST_QR").orEmpty()
         assumeTrue(text.isNotEmpty())
         val pc = Pc.fromQr(text)!!
-        val result = Sync(pc, files, likes).run(Library())
+        val result = Sync(pc, files, likes, playlists).run(Library())
         val synced = files.load()
         println("synced ${synced.tracks.size} songs and ${synced.playlists.map { it.name }}")
         assertEquals(result.added, synced.tracks.size)
         assertTrue(synced.tracks.isNotEmpty())
         assertTrue(synced.tracks.all { files.audio(it.id).length() > 100_000 })
-        assertEquals(SyncResult(), Sync(pc, files, likes).run(synced))
+        assertEquals(SyncResult(), Sync(pc, files, likes, playlists).run(synced))
         // Changes a like and puts it back.
         val song = synced.tracks.first()
         for (liked in listOf(!song.liked, song.liked)) {
             likes.set(song.id, liked)
-            Sync(pc, files, likes).run(files.load())
+            Sync(pc, files, likes, playlists).run(files.load())
             assertEquals(liked, files.load().tracks.first { it.id == song.id }.liked)
         }
     }

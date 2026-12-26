@@ -18,7 +18,13 @@ data class Track(
     val peak: Double? = null,
 )
 
-data class Playlist(val id: String, val name: String, val trackIds: List<String>)
+/** A song's place in a playlist. [id] tells apart two copies of the same song. */
+data class Entry(val id: String, val trackId: String)
+
+data class Playlist(val id: String, val name: String, val entries: List<Entry>)
+
+/** A song in a list on the screen. [entryId] is only there in playlists. */
+data class Song(val track: Track, val entryId: String? = null)
 
 /** The PC's songs and playlists. Songs only appear here once their MP3 is on the phone. */
 data class Library(
@@ -28,7 +34,9 @@ data class Library(
     private val byId = tracks.associateBy { it.id }
 
     /** A playlist's songs in order, without any that haven't been downloaded yet. */
-    fun tracksIn(playlist: Playlist): List<Track> = playlist.trackIds.mapNotNull(byId::get)
+    fun songsIn(playlist: Playlist): List<Song> = playlist.entries.mapNotNull { entry ->
+        byId[entry.trackId]?.let { Song(it, entry.id.ifEmpty { null }) }
+    }
 
     fun toJson(): String = JSONObject()
         .put("version", VERSION)
@@ -47,7 +55,8 @@ data class Library(
             JSONObject()
                 .put("id", it.id)
                 .put("name", it.name)
-                .put("trackIds", JSONArray(it.trackIds))
+                .put("trackIds", JSONArray(it.entries.map(Entry::trackId)))
+                .put("entryIds", JSONArray(it.entries.map(Entry::id)))
         }))
         .toString()
 
@@ -74,10 +83,14 @@ data class Library(
                 },
                 playlists = json.getJSONArray("playlists").objects().map {
                     val ids = it.getJSONArray("trackIds")
+                    // Missing if Hush on the PC is older.
+                    val entryIds = it.optJSONArray("entryIds")
                     Playlist(
                         id = it.getString("id"),
                         name = it.getString("name"),
-                        trackIds = List(ids.length()) { index -> ids.getString(index) },
+                        entries = List(ids.length()) { index ->
+                            Entry(entryIds?.getString(index).orEmpty(), ids.getString(index))
+                        },
                     )
                 },
             )

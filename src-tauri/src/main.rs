@@ -158,6 +158,7 @@ fn set_up(app: &App) -> Result<()> {
         let events = handle.clone();
         move || {
             let _ = events.emit(commands::LIBRARY_CHANGED, ());
+            let _ = events.emit(commands::PLAYLISTS_CHANGED, ());
         }
     });
     // Everything else still works without it.

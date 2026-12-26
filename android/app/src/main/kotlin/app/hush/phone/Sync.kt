@@ -18,6 +18,8 @@ data class SyncResult(
     val failed: Int = 0,
     /** Songs that are gone from the PC, but stay on the phone until the user decides. */
     val toConfirm: Set<String> = emptySet(),
+    /** Whether Hush on the PC can't change playlists yet. */
+    val pcTooOld: Boolean = false,
 )
 
 /** What to do with songs that are no longer on the PC. */
@@ -31,7 +33,12 @@ data class Removals(
 )
 
 /** Copies whatever is new from the PC. Slow, so it must not run on the main thread. */
-class Sync(private val pc: Pc, private val files: LibraryFiles, private val likes: PendingLikes) {
+class Sync(
+    private val pc: Pc,
+    private val files: LibraryFiles,
+    private val likes: PendingLikes,
+    private val playlists: PendingPlaylists,
+) {
     private val certificate = PinnedCertificate(pc.fingerprint)
     private val sockets = certificate.socketFactory()
 
@@ -48,7 +55,7 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
         onLibrary: (Library) -> Unit = {},
     ): SyncResult {
         // Sent first, so that the PC's list already includes them.
-        sendLikes()
+        val pcTooOld = !sendChanges()
         val latest = Library.fromJson(open("/v1/library") { it.inputStream.use { body -> body.readBytes() } }.decodeToString())
 
         val latestIds = latest.tracks.map { it.id }.toSet()
@@ -85,7 +92,7 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
             }
             val library = latest.copy(tracks = ready + staying)
             files.save(library)
-            // The app adds likes that are still waiting to be sent.
+            // The app adds changes that are still waiting to be sent.
             onLibrary(library)
         }
         // Titles, playlists and likes update first, because they're already here.
@@ -141,6 +148,7 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
             removed = gone.size - staying.size,
             failed,
             toConfirm = if (ask) staying.map { it.id }.toSet() else emptySet(),
+            pcTooOld,
         )
     }
 
@@ -152,8 +160,11 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
         old.loudness != null && new.loudness != null &&
             (old.loudness != new.loudness || old.peak != new.peak)
 
-    /** Tells the PC about songs liked or unliked on the phone. */
-    fun sendLikes() {
+    /**
+     * Tells the PC about likes and playlists that were changed on the phone. Returns false if Hush
+     * on the PC is too old for playlists. Those changes wait, and songs can still sync.
+     */
+    fun sendChanges(): Boolean {
         for ((id, liked) in likes.all()) {
             try {
                 open("/v1/tracks/$id/${if (liked) "like" else "unlike"}", method = "POST") {}
@@ -162,6 +173,21 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
             }
             likes.sent(id, liked)
         }
+        for (change in playlists.all()) {
+            try {
+                open(
+                    "/v1/playlists/${change.playlistId}/${change.action.name}",
+                    method = "POST",
+                    body = change.toJson().toString().toByteArray(),
+                ) {}
+            } catch (_: NotOnPc) {
+                // The playlist or song was deleted on the PC, which wins.
+            } catch (_: TooOld) {
+                return false
+            }
+            playlists.sent(change)
+        }
+        return true
     }
 
     /**
@@ -201,7 +227,14 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
 
     private class NotOnPc : IOException()
 
-    private fun <T> open(path: String, method: String = "GET", read: (HttpsURLConnection) -> T): T {
+    private class TooOld : SyncException("Update Hush on your PC.")
+
+    private fun <T> open(
+        path: String,
+        method: String = "GET",
+        body: ByteArray = ByteArray(0),
+        read: (HttpsURLConnection) -> T,
+    ): T {
         val connection = URL("https://${pc.address}$path").openConnection() as HttpsURLConnection
         connection.sslSocketFactory = sockets
         // The fingerprint already proves which PC this is, wherever it is on the network.
@@ -213,13 +246,15 @@ class Sync(private val pc: Pc, private val files: LibraryFiles, private val like
         try {
             if (method == "POST") {
                 connection.doOutput = true
-                connection.setFixedLengthStreamingMode(0)
-                connection.outputStream.close()
+                connection.setFixedLengthStreamingMode(body.size)
+                connection.outputStream.use { it.write(body) }
             }
             return when (connection.responseCode) {
                 200 -> read(connection)
                 401 -> throw SyncException("Your PC has a new code. Tap PC to scan it.")
-                404 -> throw NotOnPc()
+                // The PC refuses a change with 400 if it could never work, so it isn't tried again.
+                400, 404 -> throw NotOnPc()
+                405 -> throw TooOld()
                 503 -> throw SyncException("Hush on your PC can't find its music folder.")
                 else -> throw SyncException("Your PC sent an unexpected reply.")
             }

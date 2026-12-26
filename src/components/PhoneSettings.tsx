@@ -25,7 +25,7 @@ export function PhoneSettings() {
     <section>
       <h2>Phone</h2>
       <p className="hint">
-        Lets the Hush phone app copy your songs and playlists, and keeps your likes in sync, while
+        Lets the Hush phone app copy your songs, and keeps playlists and likes in sync, while
         Hush is open and both devices are on the same network. The connection is encrypted.
       </p>
       {qr && (

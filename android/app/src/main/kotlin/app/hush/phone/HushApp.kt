@@ -2,6 +2,7 @@ package app.hush.phone
 
 import android.app.Application
 import android.content.Context
+import app.hush.phone.PlaylistChange.Action
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface SyncState {
@@ -32,6 +34,7 @@ class HushApp : Application() {
     /** Only one thing talks to the PC and saves the library at a time. */
     private val connection = Mutex()
     private lateinit var likes: PendingLikes
+    private lateinit var playlists: PendingPlaylists
 
     private val _library = MutableStateFlow(Library())
     val library: StateFlow<Library> = _library
@@ -47,7 +50,10 @@ class HushApp : Application() {
         likes = PendingLikes(settings.getString("likes", null)) {
             settings.edit().putString("likes", it).apply()
         }
-        _library.value = likes.applyTo(runCatching { files.load() }.getOrDefault(Library()))
+        playlists = PendingPlaylists(settings.getString("playlists", null)) {
+            settings.edit().putString("playlists", it).apply()
+        }
+        _library.value = withChanges(runCatching { files.load() }.getOrDefault(Library()))
         val address = settings.getString("address", null)
         val code = settings.getString("code", null)
         // Missing if this phone was paired before connections were encrypted.
@@ -69,15 +75,51 @@ class HushApp : Application() {
     /** Changes a like at once, and tells the PC now or whenever it can next be reached. */
     fun setLiked(id: String, liked: Boolean) {
         likes.set(id, liked)
-        _library.update { likes.applyTo(it) }
+        changed()
+    }
+
+    /** Returns the new playlist's ID. */
+    fun createPlaylist(name: String): String {
+        val id = newId()
+        changePlaylists(PlaylistChange(id, Action.create, name.trim()))
+        return id
+    }
+
+    fun renamePlaylist(id: String, name: String) =
+        changePlaylists(PlaylistChange(id, Action.rename, name.trim()))
+
+    /** The songs stay in the library. */
+    fun deletePlaylist(id: String) = changePlaylists(PlaylistChange(id, Action.delete))
+
+    fun addToPlaylist(id: String, trackIds: List<String>) = changePlaylists(
+        *trackIds.map { PlaylistChange(id, Action.add, entry = Entry(newId(), it)) }.toTypedArray(),
+    )
+
+    fun removeFromPlaylist(id: String, song: Song) {
+        val entry = Entry(song.entryId ?: return, song.track.id)
+        changePlaylists(PlaylistChange(id, Action.remove, entry = entry))
+    }
+
+    private fun newId() = UUID.randomUUID().toString()
+
+    private fun changePlaylists(vararg changes: PlaylistChange) {
+        playlists.add(changes.toList())
+        changed()
+    }
+
+    /** The PC's library, with everything that was changed on this phone. */
+    private fun withChanges(library: Library) = playlists.applyTo(likes.applyTo(library))
+
+    private fun changed() {
+        _library.update(::withChanges)
         val pc = _pc.value ?: return
         scope.launch {
             connection.withLock {
                 try {
-                    Sync(pc, files, likes).sendLikes()
+                    Sync(pc, files, likes, playlists).sendChanges()
                     files.save(_library.value)
                 } catch (_: IOException) {
-                    // It stays in the list of likes to send, so the next sync tries again.
+                    // It stays in the list of changes to send, so the next sync tries again.
                 }
             }
         }
@@ -99,13 +141,13 @@ class HushApp : Application() {
         scope.launch {
             val end = try {
                 val result = connection.withLock {
-                    Sync(pc, files, likes).run(
+                    Sync(pc, files, likes, playlists).run(
                         current = _library.value,
                         removals,
                         onProgress = { done, total -> _sync.value = SyncState.Running(done, total) },
                         onLongSync = { SyncService.start(this@HushApp) },
-                        // Reads the likes inside the update, so a tap at the same moment isn't lost.
-                        onLibrary = { latest -> _library.update { likes.applyTo(latest) } },
+                        // Reads the changes inside the update, so a tap at the same moment isn't lost.
+                        onLibrary = { latest -> _library.update { withChanges(latest) } },
                     )
                 }
                 if (removeGone) settings.edit().remove("kept").apply()
@@ -142,6 +184,7 @@ class HushApp : Application() {
             if (result.updated > 0) add("${songs(result.updated)} updated")
             if (result.failed > 0) add("${songs(result.failed)} couldn't be copied")
         }
+        if (result.pcTooOld) return "Update Hush on your PC to sync your playlists"
         return if (parts.isEmpty()) "Up to date" else parts.joinToString(", ")
     }
 }
