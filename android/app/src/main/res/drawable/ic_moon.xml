@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The moon and sound bars from src-tauri/icons/source.svg, inside Android's safe area. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <group
+        android:pivotX="512"
+        android:pivotY="512"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <path
+            android:fillColor="#EDEDED"
+            android:pathData="M520,208a304,304 0,1 0,284 412A248,248 0,0 1,520 208Z" />
+        <path
+            android:fillColor="#EDEDED"
+            android:pathData="M648,336a24,24 0,0 1,24 24v104a24,24 0,0 1,-48 0v-104a24,24 0,0 1,24 -24Z" />
+        <path
+            android:fillColor="#EDEDED"
+            android:pathData="M736,288a24,24 0,0 1,24 24v200a24,24 0,0 1,-48 0v-200a24,24 0,0 1,24 -24Z" />
+        <path
+            android:fillColor="#EDEDED"
+            android:pathData="M824,356a24,24 0,0 1,24 24v64a24,24 0,0 1,-48 0v-64a24,24 0,0 1,24 -24Z" />
+    </group>
+</vector>

@@ -64,6 +64,12 @@ export interface PlayerState {
   index: number | null;
 }
 
+export interface PhoneSharing {
+  on: boolean;
+  address: string | null;
+  code: string;
+}
+
 /** Typed wrappers for every Rust command. Components must not call `invoke` directly. */
 export const api = {
   appVersion: () => invoke<string>("app_version"),
@@ -115,6 +121,9 @@ export const api = {
     invoke<void>("enqueue", { trackId, playNext }),
   removeFromQueue: (index: number) => invoke<void>("remove_from_queue", { index }),
   setUiVisible: (visible: boolean) => invoke<void>("set_ui_visible", { visible }),
+  getPhoneSharing: () => invoke<PhoneSharing>("get_phone_sharing"),
+  setPhoneSharing: (on: boolean) => invoke<PhoneSharing>("set_phone_sharing", { on }),
+  newPhoneCode: () => invoke<PhoneSharing>("new_phone_code"),
   logUiError: (message: string) => invoke<void>("log_ui_error", { message }),
 };
 

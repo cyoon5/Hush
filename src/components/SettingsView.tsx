@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { run, toast, useStore } from "../lib/store";
+import { PhoneSettings } from "./PhoneSettings";
 
 const SHORTCUTS = [
   ["Space", "Play or pause"],
@@ -79,6 +80,7 @@ export function SettingsView() {
             )}
           </div>
         </section>
+        <PhoneSettings />
         <section>
           <h2>YouTube downloader</h2>
           <p className="hint">

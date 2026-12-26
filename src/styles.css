@@ -679,6 +679,13 @@ progress {
   color: var(--muted);
 }
 
+.phone-detail {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  user-select: text;
+}
+
 /* Player */
 
 .player {

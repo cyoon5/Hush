@@ -8,6 +8,7 @@ mod error;
 mod files;
 mod library;
 mod log;
+mod sync;
 mod taskbar;
 
 use std::fs::{File, TryLockError};
@@ -95,6 +96,9 @@ fn main() {
             commands::remove_from_queue,
             commands::set_ui_visible,
             commands::log_ui_error,
+            commands::get_phone_sharing,
+            commands::set_phone_sharing,
+            commands::new_phone_code,
         ])
         .build(tauri::generate_context!());
 
@@ -137,6 +141,13 @@ fn set_up(app: &App) -> Result<()> {
     app.manage(library.clone());
 
     let controls = start_player(app, library.clone(), &data_dir)?;
+
+    let sharing = sync::Sharing::new(library.clone());
+    // Everything else still works without it.
+    if let Err(error) = sharing.resume() {
+        log!("phone sharing isn't available: {error}");
+    }
+    app.manage(sharing);
 
     measure_in_background(&library);
     let events = handle.clone();

@@ -17,6 +17,7 @@ use crate::audio::engine::{Command, PlayerHandle, PlayerState};
 use crate::download::Downloads;
 use crate::error::{Error, Result};
 use crate::library::{Library, LibraryView};
+use crate::sync::{PhoneSharing, Sharing};
 
 type Lib<'a> = State<'a, Arc<Library>>;
 type Dl<'a> = State<'a, Arc<Downloads>>;
@@ -307,4 +308,21 @@ pub fn set_ui_visible(player: Player, visible: bool) -> Result<()> {
 pub fn log_ui_error(message: String) {
     let message: String = message.chars().take(500).collect();
     crate::log::log!("UI: {message}");
+}
+
+// Phone
+
+#[tauri::command(async)]
+pub fn get_phone_sharing(sharing: State<Sharing>) -> Result<PhoneSharing> {
+    sharing.status()
+}
+
+#[tauri::command(async)]
+pub fn set_phone_sharing(sharing: State<Sharing>, on: bool) -> Result<PhoneSharing> {
+    sharing.set_on(on)
+}
+
+#[tauri::command(async)]
+pub fn new_phone_code(sharing: State<Sharing>) -> Result<PhoneSharing> {
+    sharing.new_code()
 }

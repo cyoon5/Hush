@@ -39,3 +39,11 @@ src-tauri/binaries/
 .idea/
 Thumbs.db
 Desktop.ini
+
+# Android app
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
