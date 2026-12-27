@@ -50,12 +50,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -90,17 +92,29 @@ fun MiniPlayer(
     playing: NowPlaying,
     files: LibraryFiles,
     liked: Boolean,
+    swipe: SongSwipe,
     onLike: () -> Unit,
     onOpen: () -> Unit,
 ) {
     val position = rememberPosition(player, playing)
-    Column(Modifier.background(Color(0xFF111111)).clickable(onClickLabel = "Open player", onClick = onOpen)) {
+    Column(
+        Modifier
+            .background(Color(0xFF111111))
+            .clickable(onClickLabel = "Open player", onClick = onOpen),
+    ) {
         Row(
             Modifier.padding(start = 12.dp, top = 6.dp, end = 4.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Cover(files.cover(playing.id), Modifier.size(42.dp))
-            Names(playing.title, playing.artist, Modifier.weight(1f).padding(horizontal = 12.dp))
+            Box(Modifier.weight(1f).clipToBounds().onSizeChanged { swipe.width = it.width }) {
+                Row(
+                    Modifier.offset { IntOffset(swipe.shift.roundToInt(), 0) },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Cover(files.cover(playing.id), Modifier.size(42.dp))
+                    Names(playing.title, playing.artist, Modifier.weight(1f).padding(horizontal = 12.dp))
+                }
+            }
             LikeButton(liked, onLike)
             PlayPauseButton(player, playing)
         }

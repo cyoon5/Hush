@@ -165,7 +165,9 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
     }
     BackHandler(enabled = playlist != null) { if (picking) picking = false else playlistId = null }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+    val swipe = rememberSongSwipe()
+    val swiping = swipe.on(player, enabled = playing != null && !picking)
+    Column(Modifier.fillMaxSize().then(swiping).systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Tab.entries.forEach {
                 TextButton(onClick = { tab = it; playlistId = null; picking = false }) {
@@ -246,7 +248,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
             }
         }
         if (player != null && playing != null) {
-            MiniPlayer(player, playing, app.files, liked, onLike, onOpen = { playerOpen = true })
+            MiniPlayer(player, playing, app.files, liked, swipe, onLike, onOpen = { playerOpen = true })
         }
     }
     PlaylistDialogs(dialog, library.playlists, app, onChange = { dialog = it }) { playlistId = it }

@@ -21,11 +21,13 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.MainScope
@@ -65,6 +67,7 @@ class PlaybackService : MediaSessionService() {
             removeDeleted(player, it)
             showLike(player)
         } }
+        setMediaNotificationProvider(HeartFirst(this))
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -237,6 +240,22 @@ class PlaybackService : MediaSessionService() {
 
     private companion object {
         val LIKE = SessionCommand("app.hush.phone.LIKE", Bundle.EMPTY)
+    }
+}
+
+/** Puts the heart to the left of the other buttons on the lock screen and in the notification. */
+@OptIn(UnstableApi::class)
+private class HeartFirst(context: Context) : DefaultMediaNotificationProvider(context) {
+    override fun getMediaButtons(
+        session: MediaSession,
+        playerCommands: Player.Commands,
+        mediaButtonPreferences: ImmutableList<CommandButton>,
+        showPauseButton: Boolean,
+    ): ImmutableList<CommandButton> {
+        val usual = super.getMediaButtons(session, playerCommands, mediaButtonPreferences, showPauseButton)
+        // The heart is the only button that isn't one of the player's own.
+        val (hearts, others) = usual.partition { it.sessionCommand != null }
+        return ImmutableList.copyOf(hearts + others)
     }
 }
 
