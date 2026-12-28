@@ -196,6 +196,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                 }
             }
             val add: (Song) -> Unit = { dialog = PlaylistDialog.AddSong(it.track.id) }
+            val like: (Track) -> Unit = { app.setLiked(it.id, !it.liked) }
             when {
                 playlist != null && picking -> SongPicker(playlist, library.tracks, app.files) {
                     app.addToPlaylist(playlist.id, it)
@@ -207,6 +208,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                     app.files,
                     playing?.id,
                     play,
+                    like,
                     add,
                     onRemove = { app.removeFromPlaylist(playlist.id, it) },
                 ) {
@@ -243,7 +245,7 @@ private fun LibraryScreen(app: HushApp, onPair: () -> Unit) {
                 }
                 else -> {
                     val tracks = if (tab == Tab.Liked) library.tracks.filter { it.liked } else library.tracks
-                    TrackList(tab.label, tracks.map { Song(it) }, app.files, playing?.id, play, add)
+                    TrackList(tab.label, tracks.map { Song(it) }, app.files, playing?.id, play, like, add)
                 }
             }
         }
@@ -300,6 +302,7 @@ private fun TrackList(
     playingId: String?,
     /** Gets the list's name, its songs and the chosen song's place. */
     onPlay: (String, List<Track>, Int) -> Unit,
+    onLike: (Track) -> Unit,
     onAdd: (Song) -> Unit,
     onRemove: ((Song) -> Unit)? = null,
     buttons: @Composable () -> Unit = {},
@@ -333,7 +336,13 @@ private fun TrackList(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Cover(files.cover(track.id), Modifier.size(48.dp))
-                Names(track.title, track.artist, Modifier.weight(1f).padding(horizontal = 14.dp))
+                Names(track.title, track.artist, Modifier.weight(1f).padding(start = 14.dp))
+                PlayerButton(
+                    if (track.liked) R.drawable.ic_heart_filled else R.drawable.ic_heart,
+                    if (track.liked) "Unlike ${track.title}" else "Like ${track.title}",
+                    active = track.liked,
+                    size = 20,
+                ) { onLike(track) }
                 Text(time(track.durationMs), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 // Entries from an older Hush on the PC can't be removed.
                 val remove = onRemove?.takeIf { song.entryId != null }?.let { { it(song) } }
